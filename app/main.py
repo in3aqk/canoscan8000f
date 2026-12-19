@@ -3,6 +3,7 @@
 Anteprima del piano, selezione dei fotogrammi (formati predefiniti o area libera),
 scansione in sequenza e salvataggio in TIFF/PNG/JPEG.
 """
+import json
 import os
 import queue
 import threading
@@ -15,6 +16,11 @@ import tifffile
 from PIL import Image, ImageTk
 
 from backend import BED_H, BED_W, UNITS, Cancelled, Scanner, ScanError
+from detect import detect_frames
+
+STATE_DIR = os.path.expanduser('~/Library/Application Support/CanoScan8000F')
+SESSION_FILE = os.path.join(STATE_DIR, 'session.json')
+PREVIEW_FILE = os.path.join(STATE_DIR, 'last_preview.png')
 
 PREVIEW_DPI = 75
 MM = UNITS / 25.4  # unita' scanner per millimetro
@@ -87,13 +93,15 @@ class App:
         self.events = queue.Queue()
         self.cancel_flag = threading.Event()
         self.busy = False
-        self.preview_img = None      # PIL, a PREVIEW_DPI
+        self.preview_img = None      # PIL, a PREVIEW_DPI (con livelli, solo per vederla)
+        self.preview_raw = None      # PIL grezza, per il rilevamento
         self.photo = None
         self.scale = 1.0             # pixel canvas per pixel anteprima
         self.frames = []
         self.selected = None
         self.drag = None
         self._build_ui()
+        self._load_session()
         threading.Thread(target=self._worker, daemon=True).start()
         root.after(100, self._poll)
         root.protocol('WM_DELETE_WINDOW', self._quit)
@@ -124,6 +132,12 @@ class App:
                         variable=self.source).pack(anchor='w')
         self.btn_preview = ttk.Button(box, text='Preview', command=self._preview)
         self.btn_preview.pack(fill='x', pady=(6, 0))
+        row = ttk.Frame(box)
+        row.pack(fill='x', pady=(4, 0))
+        self.btn_detect = ttk.Button(row, text='Detect frames', command=self._detect)
+        self.btn_detect.pack(side='left', expand=True, fill='x')
+        self.autodetect = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text='after preview', variable=self.autodetect).pack(side='left')
 
         box = ttk.LabelFrame(side, text='Frames', padding=6)
         box.pack(fill='x', pady=4)
@@ -253,6 +267,7 @@ class App:
                           font=('Helvetica', 12, 'bold'))
 
     def _refresh_list(self):
+        self._save_session()
         self.listbox.delete(0, 'end')
         for i, f in enumerate(self.frames):
             self.listbox.insert('end', '%d  %s' % (i + 1, f.label()))
@@ -343,12 +358,68 @@ class App:
         if d:
             self.outdir.set(d)
 
+    # ---------------------------------------------------------- rilevamento
+    def _detect(self):
+        if self.preview_raw is None or self.busy:
+            return
+        found = detect_frames(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get())
+        if not found:
+            self.status.config(text='No frames detected: add them by clicking the preview.')
+            return
+        self.frames = [Frame(*f) for f in found]
+        for f in self.frames:
+            self._clamp(f)
+        self.selected = None
+        self._refresh_list()
+        self.status.config(text='%d frame(s) detected. They are remembered for the next scans.'
+                                % len(self.frames))
+
+    # ---------------------------------------------------------- sessione
+    _SETTINGS = ('source', 'fmt', 'vertical', 'margin', 'dpi', 'rotation', 'mirror', 'neutral',
+                 'levels', 'outdir', 'basename', 'ftype', 'autodetect')
+
+    def _save_session(self):
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            data = {k: getattr(self, k).get() for k in self._SETTINGS}
+            data['frames'] = [[f.x, f.y, f.w, f.h] for f in self.frames]
+            with open(SESSION_FILE + '.tmp', 'w') as fh:
+                json.dump(data, fh, indent=1)
+            os.replace(SESSION_FILE + '.tmp', SESSION_FILE)
+        except (OSError, tk.TclError):
+            pass
+
+    def _load_session(self):
+        try:
+            with open(SESSION_FILE) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return
+        for k in self._SETTINGS:
+            if k in data:
+                try:
+                    getattr(self, k).set(data[k])
+                except tk.TclError:
+                    pass
+        self.frames = [Frame(*f) for f in data.get('frames', [])]
+        if os.path.exists(PREVIEW_FILE):
+            try:
+                self.preview_raw = Image.open(PREVIEW_FILE).convert('RGB')
+                self.preview_img = auto_levels(self.preview_raw)
+            except OSError:
+                pass
+        self._refresh_list()
+        if self.frames:
+            self.status.config(text='Restored %d frame(s) from last session: '
+                                    'press "Scan frames" or "Preview" for a new holder.' % len(self.frames))
+
     # ---------------------------------------------------------- lavori
     def _set_busy(self, busy):
         self.busy = busy
         st = 'disabled' if busy else 'normal'
         self.btn_preview.config(state=st)
         self.btn_scan.config(state=st)
+        self.btn_detect.config(state=st)
         self.btn_cancel.config(state='normal' if busy else 'disabled')
         if busy:
             self.cancel_flag.clear()
@@ -467,9 +538,17 @@ class App:
                     self.progress['value'] = ev[1]
                 elif kind == 'preview':
                     img = ev[1]
+                    self.preview_raw = img
                     self.preview_img = auto_levels(img)  # solo per la visualizzazione
+                    try:
+                        os.makedirs(STATE_DIR, exist_ok=True)
+                        img.save(PREVIEW_FILE)
+                    except OSError:
+                        pass
                     self._set_busy(False)
                     self.status.config(text='Preview ready. Click the frames to scan.')
+                    if self.autodetect.get() and self.source.get() == 'film':
+                        self._detect()
                     self._redraw()
                 elif kind == 'done':
                     self._set_busy(False)
@@ -492,6 +571,7 @@ class App:
             if not messagebox.askyesno('CanoScan 8000F', 'A scan is running. Cancel and quit?'):
                 return
             self.cancel_flag.set()
+        self._save_session()
         self.status.config(text='Closing: parking the carriage…')
         self.jobs.put(('quit',))
         self.root.after(15000, self.root.destroy)  # in ogni caso
