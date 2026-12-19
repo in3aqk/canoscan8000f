@@ -51,6 +51,13 @@ positive for your own curves, *B&W negative (raw)* the uninverted negative. Fram
 also finds dense negatives and ignores the glow of empty mask windows; frames can always be
 placed by hand (*Free area* or a fixed format, click to add, drag to move).
 
+**Photo prints** (*Flatbed*): the preview finds the prints on the bed by themselves (keep a
+few millimetres between them and away from the edges of the glass). Film and flatbed remember
+their own resolution and format: prints start at 600 dpi, which records everything a
+photographic print holds, with *Print 10×15 / 13×18 / 9×13* formats for placing them by hand.
+The flatbed still runs Canon's driver in the emulator, slower than the scanner: the carriage
+pauses and restarts now and then (small clicks), which is harmless.
+
 **Help → Editing the scans in Luminar Neo…** (or the *?* button next to *Film*) explains how to
 finish each film type in Luminar Neo, and how to invert the *raw* files there.
 

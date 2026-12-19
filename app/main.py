@@ -16,7 +16,7 @@ import tifffile
 from PIL import Image, ImageFilter, ImageTk
 
 from backend import BED_H, BED_W, UNITS, Cancelled, Scanner, ScanError
-from detect import detect_frames
+from detect import detect_frames, detect_prints
 import dust
 
 STATE_DIR = os.path.expanduser('~/Library/Application Support/CanoScan8000F')
@@ -37,6 +37,9 @@ FORMATS = {
     '6×7 (56×69)': (56.0, 69.0),
     '6×9 (56×84)': (56.0, 84.0),
     'Minox (8×11)': (11.0, 8.0),
+    'Print 9×13 (89×127)': (127.0, 89.0),
+    'Print 10×15 (102×152)': (152.0, 102.0),
+    'Print 13×18 (127×178)': (178.0, 127.0),
 }
 # etichetta -> (dpi orizzontali, dpi verticali, dpi del file)
 RESOLUTIONS = {
@@ -47,6 +50,10 @@ RESOLUTIONS = {
     '4800 (2400×4800, horizontal interpolated)': (2400, 4800, 4800),
 }
 DEFAULT_RES = '2400 (optical, true maximum)'
+# remembered separately for film and flatbed. Prints: 600 dpi records all the detail a
+# photographic print holds (about 300 lines per inch at best); more only adds file size.
+SOURCE_DEFAULTS = {'film': {'dpi': DEFAULT_RES, 'fmt': '35 mm slide (36×24)'},
+                   'flatbed': {'dpi': '600', 'fmt': 'Print 10×15 (102×152)'}}
 ROTATIONS = {'None': 0, '90° clockwise': -1, '180°': 2, '90° counter-clockwise': 1}  # np.rot90 k
 FILE_TYPES = {'TIFF 16 bit': '.tif', 'TIFF 8 bit': '.tif', 'JPEG 8 bit': '.jpg'}
 FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW = 'Positive (slides)', 'Colour negative', 'Colour negative (raw)'
@@ -224,6 +231,10 @@ class App:
         box = ttk.LabelFrame(side, text='Original', padding=6)
         box.pack(fill='x', pady=4)
         self.source = tk.StringVar(value='film')
+        self._cur_source = 'film'
+        self._per_source = {k: dict(v) for k, v in SOURCE_DEFAULTS.items()}
+        self._loading = False
+        self.source.trace_add('write', lambda *a: self._source_changed())
         ttk.Radiobutton(box, text='Film / slides (lid lamp)', value='film',
                         variable=self.source).pack(anchor='w')
         ttk.Radiobutton(box, text='Flatbed (documents, prints)', value='flatbed',
@@ -385,6 +396,16 @@ class App:
                 return i
         return None
 
+    def _source_changed(self):
+        """Film and flatbed keep their own resolution and format (prints: 600 dpi)."""
+        new, old = self.source.get(), self._cur_source
+        if new == old or self._loading:
+            return
+        self._per_source[old] = {'dpi': self.dpi.get(), 'fmt': self.fmt.get()}
+        self._cur_source = new
+        for k, v in self._per_source.get(new, SOURCE_DEFAULTS[new]).items():
+            getattr(self, k).set(v)
+
     def _preset_size(self):
         size = FORMATS[self.fmt.get()]
         if size is None:
@@ -514,9 +535,12 @@ class App:
     def _detect(self):
         if self.preview_raw is None or self.busy:
             return
-        size = FORMATS[self.fmt.get()] or (36.0, 24.0)
-        found = detect_frames(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get(),
-                              frame_mm=strip_frame_mm(size))
+        if self.source.get() == 'flatbed':
+            found = detect_prints(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get())
+        else:
+            size = FORMATS[self.fmt.get()] or (36.0, 24.0)
+            found = detect_frames(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get(),
+                                  frame_mm=strip_frame_mm(size))
         if not found:
             self.status.config(text='No frames detected: add them by clicking the preview.')
             return
@@ -548,6 +572,8 @@ class App:
             os.makedirs(STATE_DIR, exist_ok=True)
             data = {k: getattr(self, k).get() for k in self._SETTINGS}
             data['frames'] = [[f.x, f.y, f.w, f.h] for f in self.frames]
+            self._per_source[self.source.get()] = {'dpi': self.dpi.get(), 'fmt': self.fmt.get()}
+            data['per_source'] = self._per_source
             with open(SESSION_FILE + '.tmp', 'w') as fh:
                 json.dump(data, fh, indent=1)
             os.replace(SESSION_FILE + '.tmp', SESSION_FILE)
@@ -560,12 +586,18 @@ class App:
                 data = json.load(fh)
         except (OSError, ValueError):
             return
+        self._loading = True
         for k in self._SETTINGS:
             if k in data:
                 try:
                     getattr(self, k).set(data[k])
                 except tk.TclError:
                     pass
+        self._loading = False
+        self._cur_source = self.source.get()
+        for src, v in data.get('per_source', {}).items():
+            if src in self._per_source and isinstance(v, dict):
+                self._per_source[src].update({k: v[k] for k in ('dpi', 'fmt') if k in v})
         self.frames = [Frame(*f) for f in data.get('frames', [])]
         if os.path.exists(PREVIEW_FILE):
             try:
@@ -877,7 +909,7 @@ class App:
                         pass
                     self._set_busy(False)
                     self.status.config(text='Preview ready. Click the frames to scan.')
-                    if self.autodetect.get() and self.source.get() == 'film':
+                    if self.autodetect.get():
                         self._detect()
                     self._redraw()
                 elif kind == 'done':

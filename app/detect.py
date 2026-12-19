@@ -207,3 +207,90 @@ def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0, frame_mm=Non
     for _, _, _, group in sorted(strips, key=lambda s: (not s[0], s[1] if s[0] else s[2])):
         res.extend(conv(f) for f in group)
     return res
+
+
+PRINT_MIN_MM = 25.0      # smallest print side (passport photos are 35 mm)
+PRINT_DIFF = 14          # 8-bit colour distance from the lid that counts as paper
+PRINT_LINE_MM = 1.0      # thinner than 2 mm (edges and seams of the lid): not a print
+PRINT_FILL = 0.6         # a print fills most of its bounding box
+
+
+def _erode(mask, r):
+    return _box_mean(mask.astype(np.float32), r) > 0.999
+
+
+def _dilate(mask, r):
+    return _box_mean(mask.astype(np.float32), r) > 0.001
+
+
+def _xy_cut(mask, x0, y0, x1, y1, gap, keep=0.3, cut=0.15):
+    """Split a region where whole rows or columns are almost empty (prints joined only by a
+    strip along the edge of the bed), and trim edges that are mostly empty."""
+    out, todo = [], [(x0, y0, x1, y1)]
+    while todo:
+        x0, y0, x1, y1 = todo.pop()
+        sub = mask[y0:y1, x0:x1]
+        if sub.size == 0:
+            continue
+        rows, cols = sub.mean(axis=1), sub.mean(axis=0)
+        ry, rx = np.nonzero(rows > keep)[0], np.nonzero(cols > keep)[0]
+        if len(ry) == 0 or len(rx) == 0:
+            continue
+        t = (x0 + rx[0], y0 + ry[0], x0 + rx[-1] + 1, y0 + ry[-1] + 1)
+        if t != (x0, y0, x1, y1):
+            todo.append(t)
+            continue
+        split = None
+        for prof, horizontal in ((rows, True), (cols, False)):
+            low = prof < cut
+            i = 0
+            while i < len(low) and split is None:
+                if low[i]:
+                    j = i
+                    while j < len(low) and low[j]:
+                        j += 1
+                    if j - i >= gap and i > 0 and j < len(low):
+                        split = (horizontal, i, j)
+                    i = j
+                else:
+                    i += 1
+            if split:
+                break
+        if split is None:
+            out.append((x0, y0, x1, y1))
+        elif split[0]:
+            todo += [(x0, y0, x1, y0 + split[1]), (x0, y0 + split[2], x1, y1)]
+        else:
+            todo += [(x0, y0, x0 + split[1], y1), (x0 + split[2], y0, x1, y1)]
+    return out
+
+
+def detect_prints(preview, dpi, units_per_inch=2400, margin_mm=1.0):
+    """Photo prints on the flatbed. The lid (or its mat) is the most common colour of the bed
+    and has no texture; prints are what differs from it. Thin lid structures are opened away,
+    holes inside a print (areas that happen to match the lid colour) closed.
+    Returns [(x, y, w, h)] in scanner units, top to bottom then left to right."""
+    px_per_mm = dpi / 25.4
+    rgb = np.asarray(preview.convert('RGB')).astype(np.float32)
+    q = (rgb // 8).astype(np.int32)
+    key = (q[..., 0] * 32 + q[..., 1]) * 32 + q[..., 2]
+    bg = np.median(rgb[key == np.bincount(key.ravel()).argmax()], axis=0)
+    paper = np.abs(rgb - bg).max(axis=2) > PRINT_DIFF
+    r = max(1, int(round(PRINT_LINE_MM * px_per_mm)))
+    paper = _dilate(_erode(paper, r), r)          # opening: drop lines and specks
+    paper = _erode(_dilate(paper, 2 * r), 2 * r)  # closing: fill holes
+    gap = max(2, int(2 * px_per_mm))
+    found = []
+    for y0, x0, y1, x1, _ in _label(paper):
+        for bx0, by0, bx1, by1 in _xy_cut(paper, x0, y0, x1, y1, gap):
+            if min(by1 - by0, bx1 - bx0) < PRINT_MIN_MM * px_per_mm:
+                continue
+            if paper[by0:by1, bx0:bx1].mean() < PRINT_FILL:
+                continue
+            found.append((bx0, by0, bx1, by1))
+    u = units_per_inch / dpi
+    m = margin_mm * units_per_inch / 25.4
+    row_h = 20 * units_per_inch / 25.4
+    res = [(x0 * u - m, y0 * u - m, (x1 - x0) * u + 2 * m, (y1 - y0) * u + 2 * m)
+           for x0, y0, x1, y1 in found]
+    return sorted(res, key=lambda f: (round(f[1] / row_h), f[0]))
