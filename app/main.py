@@ -185,7 +185,6 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title('CanoScan 8000F')
-        root.geometry('1180x900')
         self.scanner = Scanner()
         self.jobs = queue.Queue()
         self.events = queue.Queue()
@@ -200,6 +199,7 @@ class App:
         self.drag = None
         self._build_ui()
         self._load_session()
+        self._fit_window()
         threading.Thread(target=self._worker, daemon=True).start()
         root.after(100, self._poll)
         root.protocol('WM_DELETE_WINDOW', self._quit)
@@ -256,8 +256,7 @@ class App:
         self.autodetect = tk.BooleanVar(value=True)
         ttk.Checkbutton(row, text='after preview', variable=self.autodetect).pack(side='left')
 
-        box = ttk.LabelFrame(side, text='Frames', padding=6)
-        box.pack(fill='x', pady=4)
+        box = frames_box = ttk.LabelFrame(side, text='Frames', padding=6)
         ttk.Label(box, text='Format').pack(anchor='w')
         self.fmt = tk.StringVar(value='35 mm slide (36×24)')
         ttk.Combobox(box, textvariable=self.fmt, values=list(FORMATS), state='readonly').pack(fill='x')
@@ -272,15 +271,14 @@ class App:
                             'In "Free area" drag to draw.\n⌫ deletes the selected frame.',
                   foreground='#666').pack(anchor='w', pady=(0, 4))
         self.listbox = tk.Listbox(box, height=8, exportselection=False)
-        self.listbox.pack(fill='x')
         self.listbox.bind('<<ListboxSelect>>', self._on_list_select)
         row = ttk.Frame(box)
-        row.pack(fill='x', pady=(4, 0))
+        row.pack(side='bottom', fill='x', pady=(4, 0))
+        self.listbox.pack(fill='both', expand=True)
         ttk.Button(row, text='Delete', command=self._delete_frame).pack(side='left', expand=True, fill='x')
         ttk.Button(row, text='Clear', command=self._clear_frames).pack(side='left', expand=True, fill='x')
 
-        box = ttk.LabelFrame(side, text='Scan', padding=6)
-        box.pack(fill='x', pady=4)
+        box = scan_box = ttk.LabelFrame(side, text='Scan', padding=6)
         grid = ttk.Frame(box)
         grid.pack(fill='x')
         ttk.Label(grid, text='Resolution (dpi)').grid(row=0, column=0, sticky='w')
@@ -308,8 +306,7 @@ class App:
         self.est = ttk.Label(box, text='', foreground='#666')
         self.est.pack(anchor='w')
 
-        box = ttk.LabelFrame(side, text='Output', padding=6)
-        box.pack(fill='x', pady=4)
+        box = output_box = ttk.LabelFrame(side, text='Output', padding=6)
         self.outdir = tk.StringVar(value=os.path.expanduser('~/Pictures/CanoScan'))
         row = ttk.Frame(box)
         row.pack(fill='x')
@@ -325,16 +322,30 @@ class App:
                      state='readonly').pack(side='left')
 
         self.btn_scan = ttk.Button(side, text='Scan frames', command=self._scan)
-        self.btn_scan.pack(fill='x', pady=(10, 4))
         self.btn_cancel = ttk.Button(side, text='Cancel', command=self.cancel_flag.set, state='disabled')
-        self.btn_cancel.pack(fill='x')
         self.progress = ttk.Progressbar(side, maximum=1.0)
-        self.progress.pack(fill='x', pady=6)
         self.status = ttk.Label(side, text='Ready. Press "Preview".', wraplength=280)
-        self.status.pack(anchor='w')
+        # from the bottom up: the buttons and the status are always visible
+        self.status.pack(side='bottom', anchor='w')
+        self.progress.pack(side='bottom', fill='x', pady=6)
+        self.btn_cancel.pack(side='bottom', fill='x')
+        self.btn_scan.pack(side='bottom', fill='x', pady=(10, 4))
+        output_box.pack(side='bottom', fill='x', pady=4)
+        scan_box.pack(side='bottom', fill='x', pady=4)
+        frames_box.pack(fill='both', expand=True, pady=4)
 
         for v in (self.dpi, self.fmt, self.ftype):
             v.trace_add('write', lambda *a: self._update_estimate())
+
+    def _fit_window(self):
+        """Open tall enough for the whole side panel, within the screen."""
+        root = self.root
+        root.update_idletasks()
+        room = root.maxsize()[1] - 40                  # title bar
+        need = root.winfo_reqheight() + 40             # status text on a few lines
+        height = min(max(need, 900), room)
+        root.geometry('%dx%d' % (min(1180, root.winfo_screenwidth()), height))
+        root.minsize(900, min(need - 100, room))       # the frame list gives way first
 
     def _luminar_help(self):
         """How to finish (or invert) each film type in Luminar."""
