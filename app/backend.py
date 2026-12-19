@@ -107,10 +107,11 @@ class Scanner:
         self.source = source
 
     # ------------------------------------------------------------ scansione
-    def scan(self, area, dpi, source='film', status=lambda s: None, progress=lambda f: None,
-             cancel=lambda: False, bits=24, ydpi=None):
-        """Scansiona area=(x, y, w, h) in 1/2400" a dpi, bits 24 o 48.
-        Ritorna (larghezza, altezza, bytes RGB: 8 bit per canale, o 16 bit big-endian)."""
+    CHUNK_LINES = 32  # righe lette per chiamata al driver (meno chiamate all'emulatore)
+
+    def _scan_stream(self, area, dpi, ydpi, bits, source, on_rows, status, progress, cancel):
+        """Una passata del carrello su area=(x, y, w, h). on_rows(first_line, data, nlines, bpl)
+        riceve blocchi di righe. Ritorna (x, y, pixel per riga, righe) effettivi."""
         with self.lock:
             if not self.connected:
                 self.connect(status)
@@ -119,7 +120,6 @@ class Scanner:
             x, y, w, h = (int(round(v)) for v in area)
             x, y = max(0, x), max(0, y)
             w, h = min(w, BED_W - x), min(h, BED_H - y)
-            ydpi = ydpi or dpi
             px, lines = w * dpi // UNITS, h * ydpi // UNITS
             if px < 8 or lines < 1:
                 raise ScanError('area too small')
@@ -132,23 +132,66 @@ class Scanner:
             status('Starting scan…')
             self._check('start', emu.api(API_START, timeout_s=600))
             bpl = px * (6 if bits == 48 else 3)
-            buf = emu.alloc(bpl)
-            out = bytearray()
+            buf = emu.alloc(bpl * self.CHUNK_LINES)
             try:
-                for i in range(lines):
+                i = 0
+                while i < lines:
                     if cancel():
                         raise Cancelled()
-                    if not emu.api(API_READ, 0, buf, bpl, timeout_s=120):
+                    n = min(self.CHUNK_LINES, lines - i)
+                    if not emu.api(API_READ, 0, buf, bpl * n, timeout_s=300):
                         raise ScanError('reading line %d: 0x%x' % (i, self._err()))
-                    out += emu.uc.mem_read(buf, bpl)
-                    if i % 16 == 0:
-                        progress(i / lines)
-                        status('Scanning %d×%d dpi: line %d of %d' % (dpi, ydpi, i, lines))
+                    on_rows(i, bytes(emu.uc.mem_read(buf, bpl * n)), n, bpl)
+                    i += n
+                    progress(i / lines)
+                    status('Scanning %d×%d dpi: line %d of %d' % (dpi, ydpi, i, lines))
             finally:
                 emu.api(API_END, timeout_s=120)
                 emu.free(buf)
-            progress(1.0)
-            return px, len(out) // bpl, bytes(out)
+            return x, y, px, lines
+
+    def scan(self, area, dpi, source='film', status=lambda s: None, progress=lambda f: None,
+             cancel=lambda: False, bits=24, ydpi=None):
+        """Scansiona area=(x, y, w, h) in 1/2400" a dpi, bits 24 o 48.
+        Ritorna (larghezza, altezza, bytes RGB: 8 bit per canale, o 16 bit big-endian)."""
+        out = bytearray()
+        _, _, px, lines = self._scan_stream(area, dpi, ydpi or dpi, bits, source,
+                                            lambda i, d, n, bpl: out.extend(d),
+                                            status, progress, cancel)
+        return px, lines, bytes(out)
+
+    def scan_regions(self, regions, dpi, source='film', status=lambda s: None,
+                     progress=lambda f: None, cancel=lambda: False, bits=48, ydpi=None):
+        """Scansiona piu' aree in UNA sola passata del carrello (l'area che le contiene tutte)
+        e ritaglia ciascuna mentre le righe arrivano. Ritorna [(larghezza, altezza, bytes)]."""
+        ydpi = ydpi or dpi
+        bx0 = max(0, min(r[0] for r in regions))
+        by0 = max(0, min(r[1] for r in regions))
+        # +1 pixel/riga per non perdere nulla negli arrotondamenti ai bordi
+        bx1 = min(BED_W, max(r[0] + r[2] for r in regions) + -(-UNITS // dpi))
+        by1 = min(BED_H, max(r[1] + r[3] for r in regions) + -(-UNITS // ydpi))
+        bpp = 6 if bits == 48 else 3
+        # posizione di ogni area in pixel/righe dentro la passata
+        crops = []
+        for x, y, w, h in regions:
+            c0 = int(round((max(x, bx0) - bx0) * dpi / UNITS))
+            l0 = int(round((max(y, by0) - by0) * ydpi / UNITS))
+            crops.append([c0, l0, int(w * dpi // UNITS), int(h * ydpi // UNITS), bytearray()])
+
+        def on_rows(first, data, n, bpl):
+            for c0, l0, cw, ch, out in crops:
+                lo, hi = max(first, l0), min(first + n, l0 + ch)
+                for line in range(lo, hi):
+                    row = (line - first) * bpl
+                    out += data[row + c0 * bpp: row + min(bpl, (c0 + cw) * bpp)]
+
+        _, _, px, lines = self._scan_stream((bx0, by0, bx1 - bx0, by1 - by0), dpi, ydpi, bits,
+                                            source, on_rows, status, progress, cancel)
+        res = []
+        for c0, l0, cw, ch, out in crops:
+            cw = min(cw, px - c0)
+            res.append((cw, len(out) // (cw * bpp), bytes(out)))
+        return res
 
     def measure_lamp(self, area=LAMP_REF_AREA, **kw):
         """Misura la luce della lampada pellicole attraverso la finestrella di calibrazione.

@@ -466,28 +466,38 @@ class App:
             except Exception as e:  # noqa: BLE001
                 post(('error', '%s: %s' % (type(e).__name__, e)))
 
+    LAMP_CACHE_S = 15 * 60  # la misura della lampada vale per 15 minuti
+
+    def _lamp_gains(self, status, cancel):
+        cached = getattr(self, '_lamp_cache', None)
+        if cached and time.time() - cached[0] < self.LAMP_CACHE_S:
+            return cached[1]
+        status('Measuring lamp (calibration window)…')
+        med, sat = self.scanner.measure_lamp(status=status, cancel=cancel)
+        if min(med) < 20000 or sat > 0.05:
+            self.events.put(('warn', 'Lamp measurement unreliable (medians %s): '
+                                     'saving without cast removal.' % [round(m) for m in med]))
+            return None
+        ref = min(med)
+        gains = [ref / m for m in med]
+        self._lamp_cache = (time.time(), gains)
+        self.events.put(('status', 'Lamp RGB %s → gains %s' % (
+            [round(m) for m in med], ['%.3f' % g for g in gains])))
+        return gains
+
     def _do_scan(self, frames, o, status, progress, cancel):
         os.makedirs(o['outdir'], exist_ok=True)
         xdpi, ydpi, fdpi = o['res']
         gains = None
         if o['neutral'] and o['source'] == 'film':
-            status('Measuring lamp (calibration window)…')
-            med, sat = self.scanner.measure_lamp(status=status, cancel=cancel)
-            if min(med) < 20000 or sat > 0.05:
-                self.events.put(('warn', 'Lamp measurement unreliable (medians %s): '
-                                         'saving without cast removal.' % [round(m) for m in med]))
-            else:
-                ref = min(med)
-                gains = [ref / m for m in med]
-                self.events.put(('status', 'Lamp RGB %s → gains %s' % (
-                    [round(m) for m in med], ['%.3f' % g for g in gains])))
+            gains = self._lamp_gains(status, cancel)
+        # una sola passata del carrello per tutti i fotogrammi
+        results = self.scanner.scan_regions([(f.x, f.y, f.w, f.h) for f in frames], xdpi,
+                                            o['source'], status=status, progress=progress,
+                                            cancel=cancel, bits=48, ydpi=ydpi)
         saved = []
-        for n, f in enumerate(frames, 1):
-            sub = lambda s, n=n: status('[%d/%d] %s' % (n, len(frames), s))
-            prog = lambda x, n=n: progress(((n - 1) + x) / len(frames))
-            w, h, data = self.scanner.scan((f.x, f.y, f.w, f.h), xdpi, o['source'], status=sub,
-                                           progress=prog, cancel=cancel, bits=48, ydpi=ydpi)
-            sub('Processing and saving…')
+        for n, (w, h, data) in enumerate(results, 1):
+            status('[%d/%d] Processing and saving…' % (n, len(results)))
             a = np.frombuffer(data, dtype='>u2').reshape(h, w, 3).astype(np.float32)
             if gains:
                 a *= np.array(gains, dtype=np.float32)
@@ -504,6 +514,7 @@ class App:
             if o['mirror']:
                 a = a[:, ::-1]
             a16 = np.clip(a + 0.5, 0, 65535).astype(np.uint16)
+            del a
             path = self._next_path(o['outdir'], o['base'], FILE_TYPES[o['ftype']])
             if o['ftype'] == 'TIFF 16 bit':
                 tifffile.imwrite(path, a16, photometric='rgb', resolution=(fdpi, fdpi),
@@ -515,6 +526,7 @@ class App:
                 else:
                     img.save(path, dpi=(fdpi, fdpi))
             saved.append(path)
+            results[n - 1] = None  # libera la memoria del fotogramma salvato
             self.events.put(('status', 'Saved %s' % os.path.basename(path)))
         self.events.put(('done', 'Done: %d file(s) in %s' % (len(saved), o['outdir'])))
 
