@@ -16,6 +16,7 @@ namespace cs8000f {
 struct Event {
     std::string k, f, d;
     long r = -1, v = -1, wv = -1, wi = -1, n = -1, off = -1, err = -1;
+    std::vector<long> args;
 };
 
 class ReplayTransport : public Transport {
@@ -31,6 +32,7 @@ public:
     long lastErr() const { return lastErr_; }
     int peekNextApi() const;                       // next API index in the trace (-1 at end)
     std::string scanSpec() const;                  // last "scan" marker seen
+    long arg(size_t i) const;                      // argument i of the current call
 
     void controlOut(uint16_t code, uint16_t index, const uint8_t* data, uint16_t len) override;
     void controlIn(uint16_t code, uint16_t index, uint8_t* data, uint16_t len) override;
@@ -47,7 +49,7 @@ private:
     [[noreturn]] void mismatch(const std::string& msg) const;
 
     std::vector<Event> ev_;
-    size_t pos_ = 0, matched_ = 0, tickPos_ = 0, callEnd_ = 0;
+    size_t pos_ = 0, matched_ = 0, tickPos_ = 0, callEnd_ = 0, callStart_ = 0;
     int callApi_ = -1;
     long lastErr_ = 0;
     uint8_t sel_ = 0;

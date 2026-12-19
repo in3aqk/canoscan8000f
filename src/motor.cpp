@@ -136,7 +136,7 @@ void Scanner::buildScanMotorTables(unsigned dpi, unsigned steps) {
         break;
     case 75:
     case 150:
-        decel(kRamp, 0x47b);  // Canon walks kRamp[0x47a..0]
+        decel(kRamp + 4, 0x47a);  // Canon walks kRamp[0x47a..1]
         total = head + 0x47d;
         break;
     default:

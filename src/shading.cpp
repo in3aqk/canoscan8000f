@@ -98,7 +98,9 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
         a_.processTime(8);
         a_.flag(0x01, 2, true);  // normal shift
     } else {
-        throw ScanError("calibration during a scan not supported yet", 0x97);
+        // black reference taken while a scan is set up: same CCD timing as the scan
+        afeOffset(setup_.xres < 0x259 ? 600 : 0x4b0);
+        period = unsigned(motor_.period);
     }
     shadingFlagsOff();
     a_.analogReduce(false);
@@ -126,16 +128,20 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
     if (quarterRes_) {
         pixels = 0xa5a;
         period /= 4;
-        a_.lineTime(2);
-        a_.processTime(2);
+        if (!scanActive_) {
+            a_.lineTime(2);
+            a_.processTime(2);
+        }
         a_.ccdMode(1);
         ccdSetting(2);
         a_.analogReduce(true);
     } else if (halfRes_) {
         pixels = 0x14b4;
         period /= 2;
-        a_.lineTime(4);
-        a_.processTime(4);
+        if (!scanActive_) {
+            a_.lineTime(4);
+            a_.processTime(4);
+        }
         a_.analogReduce(true);
         ccdSetting(1);
     } else {
@@ -278,7 +284,7 @@ void Scanner::smoothShading(std::vector<uint16_t>& d, unsigned pixels) {
 std::vector<uint8_t> Scanner::shadingTable(const std::vector<uint16_t>& white,
                                            const std::vector<uint16_t>& black) {
     const unsigned n = res2400_ ? 0x52d0 : quarterRes_ ? 0xa5a : halfRes_ ? 0x14b4 : 0x2968;
-    const uint32_t target = (film_ && irMode_ == 3) ? 0x5f000000u : film_ ? 0x78000000u : 0x7d000000u;
+    const uint32_t target = (film_ && filmKind_ == 3) ? 0x5f000000u : film_ ? 0x78000000u : 0x7d000000u;
     std::vector<uint8_t> t(280000, 0);
     size_t o = 0;
     for (unsigned p = 0; p < n; ++p) {
@@ -376,7 +382,15 @@ void Scanner::afeGain() {
         code[c] = afeGainCode(double(r[c]));
     }
     if (film_) {
+        // negative film: gains relative to the least amplified of R and G (Canon ignores B here)
         for (int c = 0; c < 3; ++c) afeRatio_[c] = r[c];
+        float pf = double(r[0]) <= double(r[1]) ? r[0] : r[1];
+        if (double(r[0]) < double(pf)) pf = r[0];
+        negGain_ = pf;
+        for (int c = 0; c < 3; ++c) {
+            negRatio_[c] = float(double(r[c]) / double(pf));
+            negAfe_[c] = uint8_t(afeGainCode(double(negRatio_[c])));
+        }
     }
     a_.afe(0x28, uint8_t(code[0]));
     a_.afe(0x29, uint8_t(code[1]));

@@ -109,6 +109,19 @@ def _make_sleep(name):
 e.uc.hook_add(_HC, _make_sleep('DelayTime'), begin=0x10004f20, end=0x10004f20)
 e.uc.hook_add(_HC, _make_sleep('delay_mini_second'), begin=0x1000a120, end=0x1000a120)
 
+# stato interno all'avvio della scansione: struttura parametri (r3, 0x2e byte) e variabili
+# globali, per tradurre si_StartScan senza indovinare (byte di stack non inizializzati compresi)
+def _dump_start(uc, addr, size, _):
+    r3 = e.reg(3)
+    emit(k='mem', f='si_StartScan', struct=bytes(uc.mem_read(r3, 0x2e)).hex(),
+         bss=bytes(uc.mem_read(0x10067e00, 0x200)).hex(),
+         bss2=bytes(uc.mem_read(0x10048c40, 0xc0)).hex(),
+         data=bytes(uc.mem_read(0x1001ca70, 0xe0)).hex(),
+         regs=bytes(uc.mem_read(0x1001f920, 0x118)).hex())
+
+
+e.uc.hook_add(_HC, _dump_start, begin=0x10010d60, end=0x10010d60)
+
 # orologio: ogni lettura di TickCount della libreria viene registrata (serve al replay)
 _tick = e.c_TickCount
 def _tick_rec(*a):

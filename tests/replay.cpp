@@ -58,6 +58,23 @@ ReplayTransport::ReplayTransport(const std::string& dir) : bin_(dir + "/bulk_in.
         e.off = num(line, "off");
         e.err = num(line, "err");
         if (k == "sleep") e.v = num(line, "ms");
+        if (k == "api") {
+            size_t a = line.find("\"args\": [");
+            if (a == std::string::npos) a = line.find("\"args\":[");
+            if (a != std::string::npos) {
+                a = line.find('[', a) + 1;
+                size_t b = line.find(']', a);
+                std::string list = line.substr(a, b - a);
+                size_t p = 0;
+                while (p < list.size()) {
+                    size_t q = list.find(',', p);
+                    if (q == std::string::npos) q = list.size();
+                    std::string item = list.substr(p, q - p);
+                    if (item.find_first_of("0123456789") != std::string::npos) e.args.push_back(std::stol(item));
+                    p = q + 1;
+                }
+            }
+        }
         ev_.push_back(e);
     }
 }
@@ -87,6 +104,7 @@ bool ReplayTransport::beginCall(int api, bool skipOthers) {
         ++pos_;
     }
     callApi_ = api;
+    callStart_ = pos_;
     ++pos_;
     tickPos_ = pos_;
     callEnd_ = pos_;
@@ -132,6 +150,13 @@ const Event& ReplayTransport::next(const char* what) {
     if (pos_ >= callEnd_) mismatch(std::string("Canon's call ended, driver still doing ") + what);
     ++matched_;
     return ev_[pos_++];
+}
+
+long ReplayTransport::arg(size_t i) const {
+    // the current call's api event precedes its traffic
+    for (size_t p = callStart_; p < ev_.size(); ++p)
+        if (ev_[p].k == "api") return i < ev_[p].args.size() ? ev_[p].args[i] : -1;
+    return -1;
 }
 
 uint32_t ReplayTransport::ticks() {

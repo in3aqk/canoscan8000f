@@ -40,6 +40,22 @@ public:
     // black references, shading table downloaded to the scanner
     void calibrate();
 
+    // Scan of an area of the film adapter. Coordinates and sizes in 1/2400 inch; resolutions
+    // 75..2400 dpi. With exposure set, the gains are 4096 = 1.0 (master stretches the line time).
+    struct ScanParams {
+        unsigned xres = 2400, yres = 2400;
+        unsigned x = 0, y = 0, width = 0, height = 0;
+        unsigned colourBits = 48;    // 24 or 48
+        bool exposure = false;
+        uint16_t master = 4096, red = 4096, green = 4096, blue = 4096;
+    };
+    void setParameters(const ScanParams& p);       // Canon API 9
+    void startScan();                              // Canon API 12
+    size_t read(uint8_t* dst, size_t n);           // Canon API 13: RGB, 16-bit little-endian
+    void endScan(bool finished);
+    unsigned scanPixels() const { return setup_.pixels; }
+    unsigned scanLines() const { return setup_.lines; }
+
     bool filmMode() const { return film_; }
 
     // Canon's preferences file with the carriage reference positions (CNQ2403w.shd format),
@@ -100,6 +116,11 @@ private:
     void setRamSegment(unsigned pixels, unsigned lines);
     void afeGain();
     void afeOffset(unsigned res);
+    // scanning
+    void scanShading(unsigned res, const std::vector<uint16_t>& white, const std::vector<uint16_t>& black);
+    uint8_t nextByte();
+    void getOneLine(std::vector<uint16_t> (&ch)[3]);
+    void readLine(std::vector<uint16_t> (&out)[3]);
     void detectCarriageUnlock();
     void delayMs(unsigned ms) { a_.transport().sleepMs(ms); }
     uint32_t ticks() { return a_.transport().ticks(); }
@@ -134,7 +155,29 @@ private:
     bool scanActive_ = false;        // calibration requested while a scan is set up
     bool skipHome_ = false;
     bool smoothShading_ = false;
-    int irMode_ = 0;
+    int filmKind_ = 0;               // Canon 0x10067fbc..: 0 negative, 2 positive, 3 infrared
+    float negGain_ = 1.0f;           // negative film: master gain from calibration
+    uint8_t negAfe_[3] = {};         // negative film: AFE gain codes from calibration
+    float negRatio_[3] = {};
+    uint16_t agAfe_[3] = {4096, 4096, 4096};  // AG data AFE gains used with exposure
+    struct ScanSetup {
+        unsigned mode = 2, xres = 0, yres = 0, x = 0, y = 0;
+        uint16_t pixels = 0, lines = 0, bits = 16;
+        bool byPixelData = false, invert = false, film = true, exposure = false;
+        uint16_t filmKind = 2;
+        uint16_t expMaster = 4096, expR = 4096, expG = 4096, expB = 4096;
+        unsigned packBytes = 0;
+    } setup_;
+    struct Reader {
+        bool active = false, stagger = false, ringReady = false;
+        unsigned lineBytes = 0, groupBytes = 0, delay = 0, cur = 0, linesOut = 0;
+        size_t remaining = 0;
+        std::vector<uint8_t> buf;
+        size_t bufPos = 0;
+        std::vector<uint16_t> line[3], ring[3];
+        std::vector<uint8_t> out;
+        size_t outPos = 0;
+    } rd_;
     unsigned segBits_ = 16, segChannels_ = 3;  // scan format used by the RAM split
     std::vector<uint16_t> whiteRef_, blackRef_;
     float afeRatio_[3] = {};
