@@ -47,12 +47,12 @@ own conversion tools.
 
 **Black-and-white negatives**, saved as 16-bit greyscale, with the same three choices:
 *B&W negative (finished)* gives a ready-to-use positive, *B&W negative* a flat log-encoded
-positive for your own curves, *B&W negative (raw)* the uninverted negative.
+positive for your own curves, *B&W negative (raw)* the uninverted negative. Frame detection
+also finds dense negatives and ignores the glow of empty mask windows; frames can always be
+placed by hand (*Free area* or a fixed format, click to add, drag to move).
 
-**Help → Editing the scans in Luminar…** (or the *?* button next to *Film*) explains how to
-finish each film type in Luminar, and how to invert the *raw* files there. Frame detection also finds dense negatives
-and ignores the glow of empty mask windows; frames can always be placed by hand (*Free area* or a
-fixed format, click to add, drag to move).
+**Help → Editing the scans in Luminar Neo…** (or the *?* button next to *Film*) explains how to
+finish each film type in Luminar Neo, and how to invert the *raw* files there.
 
 **Dust removal** (*Remove dust*): after the colour pass the carriage makes a second pass with
 the film adapter's infrared LED. Colour film dyes are almost transparent to infrared, dust and

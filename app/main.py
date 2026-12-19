@@ -125,48 +125,52 @@ class Frame:
 
 
 LUMINAR_HELP = [
-    ('h1', 'Editing the scans in Luminar'),
-    ('p', 'Tool names change a little between Luminar versions (Neo, AI, 4): look for Curves, '
-          'White Balance, Contrast, Saturation and Black & White in the Develop / Essentials '
-          'tools. Edit one frame, then copy its adjustments to the rest of the roll '
-          '(Copy/Paste or Sync Adjustments): the app uses the same inversion for every frame '
-          'of a batch, so the settings carry over.'),
+    ('h1', 'Editing the scans in Luminar Neo'),
+    ('p', 'Everything below is in the Edit view. Curves are in the Develop tool (Essentials): the '
+          'white dot edits all channels, the red, green and blue dots one channel each. White '
+          'balance (Temperature, Tint and the eyedropper) is in Develop too.'),
+    ('p', 'Edit one frame, then apply it to the whole roll: in the Catalog select the edited '
+          'frame and the others, right-click > Adjustments > Sync Adjustments (Shift+Cmd+S). '
+          'Crop is not synced. The app uses the same inversion for every frame of a batch, so '
+          'the settings carry over well.'),
     ('h2', 'Positive (slides)'),
     ('p', 'Nothing to invert. Correct white balance, contrast and saturation as with any photo.'),
     ('h2', 'Colour negative (finished)  /  B&W negative (finished)'),
     ('p', 'Already a positive with normal contrast. Only the usual touches:'),
-    ('li', 'White balance: pick a white or neutral grey with the eyedropper (indoor shots '
-           'may keep a slight purple cast).'),
-    ('li', 'Exposure, contrast, saturation to taste.'),
+    ('li', 'Develop > white balance eyedropper on a white or neutral grey (indoor shots may '
+           'keep a slight purple cast).'),
+    ('li', 'Exposure, contrast, saturation to taste; Enhance AI works well here.'),
     ('h2', 'Colour negative  /  B&W negative'),
     ('p', 'Already inverted, but deliberately flat (log-encoded): the whole tonal range is '
           'kept for you to shape.'),
-    ('li', 'Curves: drag the black point and the white point in to where the histogram starts '
-           'and ends.'),
-    ('li', 'Add a gentle S curve (or raise Contrast): this makes the biggest difference.'),
-    ('li', 'Colour: set white balance on a neutral grey, then raise saturation a little. '
-           'Enhance AI / automatic tools usually work well on these files.'),
+    ('li', 'Develop > Curves (white dot): drag the black point and the white point in to where '
+           'the histogram starts and ends.'),
+    ('li', 'Add a gentle S curve, or raise Contrast / Smart Contrast: this makes the biggest '
+           'difference.'),
+    ('li', 'Colour film: white balance eyedropper on a neutral grey, then a little more '
+           'saturation (or Enhance AI).'),
     ('h2', 'Colour negative (raw)'),
-    ('p', 'The exposed negative, not inverted. To invert it in Luminar:'),
-    ('li', 'Curves, RGB curve: drag the bottom-left point to the top-left and the top-right '
-           'point to the bottom-right. The picture turns positive with a blue-cyan cast '
-           '(the orange mask, inverted).'),
-    ('li', 'In the Red, Green and Blue curves move each channel\'s two end points to the edges '
-           'of that channel\'s histogram: the cast goes away.'),
-    ('li', 'The result is flat: add contrast with an S curve, then white balance and '
-           'saturation.'),
+    ('p', 'The exposed negative, not inverted. To invert it in Luminar Neo:'),
+    ('li', 'Develop > Curves, white dot: drag the bottom-left point to the top-left and the '
+           'top-right point to the bottom-right. The picture turns positive with a blue-cyan '
+           'cast (the orange mask, inverted).'),
+    ('li', 'Red, green and blue dots in turn: move each channel\'s two end points in to the edges '
+           'of that channel\'s histogram. The cast goes away.'),
+    ('li', 'The result is flat: add an S curve, then white balance and saturation.'),
     ('p', 'This is slower and colour is harder to get right than choosing Colour negative or '
           'Colour negative (finished) in the app.'),
     ('h2', 'B&W negative (raw)'),
-    ('p', 'The negative in greyscale, not inverted. To invert it in Luminar:'),
-    ('li', 'Curves, RGB curve: drag the bottom-left point to the top-left and the top-right '
-           'point to the bottom-right.'),
+    ('p', 'The negative in greyscale, not inverted. To invert it in Luminar Neo:'),
+    ('li', 'Develop > Curves, white dot: drag the bottom-left point to the top-left and the '
+           'top-right point to the bottom-right.'),
     ('li', 'Move the two end points in to the edges of the histogram, then add an S curve for '
            'contrast.'),
     ('h2', 'Tips'),
-    ('li', 'Frames scanned upside down: rotate them in the app (Rotation) or in Luminar.'),
-    ('li', 'Black-and-white files are single-channel greyscale TIFF; Luminar edits them as '
-           'usual, colour tools simply have no effect.'),
+    ('li', 'Frames scanned upside down: rotate them in the app (Rotation) before scanning, '
+           'or in Luminar Neo with Crop & Rotate (one frame at a time).'),
+    ('li', 'Black-and-white files are single-channel greyscale TIFF: the tonal tools work as '
+           'usual, colour tools have no effect.'),
+    ('li', 'Menu and tool names can move a little between Luminar Neo updates.'),
 ]
 
 
@@ -209,7 +213,8 @@ class App:
 
         menubar = tk.Menu(root)
         helpmenu = tk.Menu(menubar, name='help', tearoff=0)
-        helpmenu.add_command(label='Editing the scans in Luminar…', command=self._luminar_help)
+        helpmenu.add_command(label='Editing the scans in Luminar Neo…',
+                             command=self._luminar_help)
         menubar.add_cascade(label='Help', menu=helpmenu)
         root.config(menu=menubar)
 
@@ -327,7 +332,7 @@ class App:
             win.lift()
             return
         win = self._help_win = tk.Toplevel(self.root)
-        win.title('Editing the scans in Luminar')
+        win.title('Editing the scans in Luminar Neo')
         win.geometry('620x640')
         frame = ttk.Frame(win, padding=8)
         frame.pack(fill='both', expand=True)
