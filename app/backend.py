@@ -18,6 +18,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 
 UNITS = 2400                    # unita' per pollice
 BED_W, BED_H = 0x4fc0, 0x6da0   # area massima: 8.5" x 11.7"
+BYTES_PER_PIXEL = {48: 6, 24: 3, 16: 2, 8: 1}   # 16 e 8: grigi (IR)
 ERR_WARMING = 0xa4
 CS_CANCELLED = 0x1000
 # finestrella di calibrazione nel coperchio (lampada a vista), parte centrale: x, y, w, h
@@ -72,9 +73,10 @@ class NativeDriver:
         lib.cs_error.argtypes = [P]
         lib.cs_error_code.argtypes = [P]
         lib.cs_cancel.argtypes = [P]
-        lib.cs_lamp.argtypes = [P, I]
+        lib.cs_lamp.argtypes = [P, I, I]
         lib.cs_set_scan.argtypes = [P, U, U, U, U, U, U, U, I, U, U, U, U]
-        for f in ('cs_calibrate', 'cs_start', 'cs_end'):
+        lib.cs_calibrate.argtypes = [P, I]
+        for f in ('cs_start', 'cs_end'):
             getattr(lib, f).argtypes = [P]
         lib.cs_read.restype = ctypes.c_long
         lib.cs_read.argtypes = [P, ctypes.c_char_p, S]
@@ -115,9 +117,10 @@ class NativeDriver:
         return r
 
     def lamp(self, source, film_byte):
-        if source != 'film':
+        if source not in ('film', 'ir'):
             raise ScanError('the native driver supports the film adapter only')
-        return self._check('lamp', self._blocking(lambda: self.lib.cs_lamp(self.h, film_byte))) == 1
+        ir = 1 if source == 'ir' else 0
+        return self._check('lamp', self._blocking(lambda: self.lib.cs_lamp(self.h, film_byte, ir))) == 1
 
     def set_scan(self, dpi, ydpi, x, y, w, h, bits, gains):
         e = 1 if gains else 0
@@ -127,7 +130,8 @@ class NativeDriver:
                                                        g.get(19, 4096), g.get(20, 4096)))
 
     def calibrate(self, source):
-        self._check('calibration', self._blocking(lambda: self.lib.cs_calibrate(self.h)))
+        ir = 1 if source == 'ir' else 0
+        self._check('calibration', self._blocking(lambda: self.lib.cs_calibrate(self.h, ir)))
 
     def start(self):
         self._check('start', self._blocking(lambda: self.lib.cs_start(self.h)))
@@ -196,7 +200,8 @@ class EmuDriver:
 
     def lamp(self, source, film_byte):
         emu = self.emu
-        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 0, 0, 0,
+        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 0 if source == 'flatbed' else 1, 0,
+                                            1 if source == 'ir' else 0, 0, 0,
                                             film_byte, 0, 0, 0, 0]))
         if emu.api(self.API_LAMP, self._lamp, timeout_s=120):
             return True
@@ -208,7 +213,7 @@ class EmuDriver:
     def set_scan(self, dpi, ydpi, x, y, w, h, bits, gains):
         emu = self.emu
         emu.uc.mem_write(self._param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) +
-                         bytes([4, 0, bits]) + bytes(0x20 - 19) +
+                         bytes([4 if bits in (24, 48) else 2, 0, bits]) + bytes(0x20 - 19) +
                          bytes([1 if gains else 0]) + bytes(3))
         if gains:
             g = emu.alloc(0x40)
@@ -222,8 +227,8 @@ class EmuDriver:
         self._check('parameters', emu.api(self.API_SETPARAM, self._param))
 
     def calibrate(self, source):
-        self._check('calibration', self.emu.api(self.API_SHADING, 1 if source == 'film' else 0,
-                                                timeout_s=600))
+        self._check('calibration', self.emu.api(self.API_SHADING,
+                                                {'film': 1, 'ir': 2}.get(source, 0), timeout_s=600))
 
     def start(self):
         self._check('start', self.emu.api(self.API_START, timeout_s=600))
@@ -304,8 +309,8 @@ class Scanner:
         while not self.drv.lamp(source, self.film_byte):
             if time.time() - t0 > 300:
                 raise ScanError('lamp: warm-up took too long')
-            status('Warming up %s lamp… %d s' % ('film' if source == 'film' else 'flatbed',
-                                                      time.time() - t0))
+            status('Warming up %s… %d s' % ({'film': 'film lamp', 'ir': 'infrared LED'}.get(
+                source, 'flatbed lamp'), time.time() - t0))
             if cancel():
                 raise Cancelled()
             time.sleep(1)
@@ -336,7 +341,7 @@ class Scanner:
                 drv.calibrate(source)
                 status('Starting scan…')
                 drv.start()
-                bpl = px * (6 if bits == 48 else 3)
+                bpl = px * BYTES_PER_PIXEL[bits]
                 i = 0
                 while i < lines:
                     if cancel():
@@ -357,8 +362,9 @@ class Scanner:
 
     def scan(self, area, dpi, source='film', status=lambda s: None, progress=lambda f: None,
              cancel=lambda: False, bits=24, ydpi=None):
-        """Scansiona area=(x, y, w, h) in 1/2400" a dpi, bits 24 o 48.
-        Ritorna (larghezza, altezza, bytes RGB: 8 o 16 bit per canale, come il driver Canon)."""
+        """Scansiona area=(x, y, w, h) in 1/2400" a dpi, bits 24 o 48 (colore) o 16 (grigio).
+        source 'ir': LED infrarosso della pellicola (bits=16): mappa di polvere e graffi.
+        Ritorna (larghezza, altezza, bytes RGB o grigi: 8 o 16 bit big-endian per campione)."""
         out = bytearray()
         _, _, px, lines = self._scan_stream(area, dpi, ydpi or dpi, bits, source,
                                             lambda i, d, n, bpl: out.extend(d),
@@ -399,7 +405,7 @@ class Scanner:
         # +1 pixel/riga per non perdere nulla negli arrotondamenti ai bordi
         bx1 = min(BED_W, max(r[0] + r[2] for r in regions) + -(-UNITS // dpi))
         by1 = min(BED_H, max(r[1] + r[3] for r in regions) + -(-UNITS // ydpi))
-        bpp = 6 if bits == 48 else 3
+        bpp = BYTES_PER_PIXEL[bits]
         # posizione di ogni area in pixel/righe dentro la passata
         crops = []
         for x, y, w, h in regions:

@@ -27,10 +27,28 @@ bool allAbove(const unsigned v[3], unsigned limit) { return v[0] > limit && v[1]
 // Canon API 7. Returns true when the light source is ready.
 bool Scanner::lamp(const LampRequest& req) {
     if (!req.film) throw ScanError("flatbed lamp not supported yet", 0x97);
-    if (req.infrared) throw ScanError("infrared LED not supported yet", 0x97);
+    if (scanEnded_) {
+        // after a finished scan Canon lets the carriage get back home first
+        delayMs(1000);
+        scanEnded_ = false;
+        const uint32_t t0 = ticks();
+        bool waited = false;
+        while (!a_.atHome()) {
+            waited = true;
+            if (ticks() - t0 > 30000) fail("carriage did not return home", 0xb0);
+            delayMs(1000);
+        }
+        if (waited) delayMs(500);
+    }
     if (!filmAdapterPresent()) throw ScanError("film adapter not connected", kErrNoFilmAdapter);
     const bool first = !sourceIsFilm_;
     sourceIsFilm_ = true;
+    if (req.infrared) {
+        // the IR LED needs no warm-up: Canon only reports "warming" on the first call
+        lampMode_ = 3;
+        ledOn();
+        return !first;
+    }
     lampMode_ = (req.filmType == 0 || req.filmType == 4) ? 2 : 0;
     if (!a_.filmLampOn()) filmLampOn();
     if (first) return false;
@@ -58,6 +76,14 @@ void Scanner::filmLampOn() {
     a_.lampPwm(filmPwm_, flatbedPwm_);
     a_.filmLamp(true);
     a_.ir(false);
+}
+
+// si_LEDOn: the film adapter's infrared LED (VAROS on, lamps off)
+void Scanner::ledOn() {
+    allLampsOff();
+    a_.irPwm(varosPwm_, 0x29a);
+    a_.varos(true);
+    a_.ir(true);
 }
 
 void Scanner::readWarmup() {

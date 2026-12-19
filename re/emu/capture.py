@@ -14,6 +14,7 @@ Uscita in traces/<nome>/:
 
 Uso: capture.py nome --source film|flatbed scan1 [scan2 ...]
      ogni scan: dpi,ydpi,bits,x,y,w,h[,ag]   (coordinate in 1/2400"; ag = esposizione x per R,G,B 'r:g:b')
+     bits 24/48 colore, 8/16 grigi; 'ir' / 'rgb' al posto di uno scan cambia sorgente (LED IR / lampada)
 """
 import argparse
 import json
@@ -151,18 +152,31 @@ api(21, g)
 emit(k='agdata', d=bytes(e.uc.mem_read(g, 0x2c)).hex())
 
 lamp = e.alloc(16)
-e.uc.mem_write(lamp, bytes([0, 0, 0, 1 if args.source == 'film' else 0, 0, 0, 0, 0, 4, 0, 0, 0, 0]))
-while True:
-    r, err = api(7, lamp, timeout_s=120)
-    if r:
-        break
-    if err != 0xa4:
-        raise SystemExit('lampada: errore 0x%x' % err)
-    time.sleep(1)
-print('lampada pronta %.0fs' % (time.time() - t0), flush=True)
+ir_on = False
+
+
+def set_lamp(ir):
+    global ir_on
+    ir_on = ir
+    e.uc.mem_write(lamp, bytes([0, 0, 0, 1 if args.source == 'film' else 0, 0, 1 if ir else 0, 0, 0, 4, 0, 0, 0, 0]))
+    emit(k='lamp', ir=ir)
+    while True:
+        r, err = api(7, lamp, timeout_s=120)
+        if r:
+            break
+        if err != 0xa4:
+            raise SystemExit('lampada: errore 0x%x' % err)
+        time.sleep(1)
+    print('%s pronta %.0fs' % ('LED IR' if ir else 'lampada', time.time() - t0), flush=True)
+
+
+set_lamp(False)
 
 param = e.alloc(0x40)
 for spec in args.scans:
+    if spec in ('ir', 'rgb'):
+        set_lamp(spec == 'ir')
+        continue
     f = spec.split(',')
     dpi, ydpi, bits, x, y, w, h = (int(v) for v in f[:7])
     ag = [float(v) for v in f[7].split(':')] if len(f) > 7 else None
@@ -173,15 +187,15 @@ for spec in args.scans:
         vals[18:21] = [int(v * 0x1000) for v in ag]
         e.uc.mem_write(g, struct.pack('>22H', *vals))
         api(20, g)
-    e.uc.mem_write(param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) + bytes([4, 0, bits]) +
+    e.uc.mem_write(param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) + bytes([4 if bits in (24, 48) else 2, 0, bits]) +
                    bytes(0x20 - 19) + bytes([1 if ag else 0]) + bytes(3))
     emit(k='scan', spec=spec)
     api(9, param)
     emit(k='param', d=bytes(e.uc.mem_read(param, 0x24)).hex())
-    api(11, 1 if args.source == 'film' else 0, timeout_s=600)
+    api(11, (2 if ir_on else 1) if args.source == 'film' else 0, timeout_s=600)
     api(12, timeout_s=600)
     px, lines = w * dpi // 2400, h * ydpi // 2400
-    bpl = px * (6 if bits == 48 else 3 if bits == 24 else 1)
+    bpl = px * (6 if bits == 48 else 3 if bits == 24 else 2 if bits == 16 else 1)
     buf = e.alloc(bpl * 16)
     i = 0
     while i < lines:

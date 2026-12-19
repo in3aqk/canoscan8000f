@@ -7,8 +7,10 @@ Status: **working** – film/slide scanning up to 2400 dpi optical, 48-bit (16 b
 neutral TIFF output, through a tkinter app, on a **native C++ driver** (libusb, no kernel
 extension). The native driver re-implements Canon's driver step by step and is verified against
 it: replaying sessions recorded from Canon's driver, every USB transfer, clock reading, pause and
-image byte is identical. Flatbed scanning still uses Canon's original PowerPC library in an
-emulator (`CS8000F_DRIVER=emu`).
+image byte is identical. The driver also scans with the film adapter's **infrared LED**
+(16-bit grey, the raw material for dust and scratch maps; the app does not use it yet).
+Flatbed scanning still uses Canon's original PowerPC library in an emulator
+(`CS8000F_DRIVER=emu`).
 
 ## App
 

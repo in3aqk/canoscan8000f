@@ -69,7 +69,7 @@ int main(int argc, char** argv) {
                 std::printf("init: ok\n");
                 break;
             case 7: {
-                bool ready = s.lamp({true, false, 4});
+                bool ready = s.lamp({true, t.lampIr(), 4});
                 r = t.endCall();
                 ++lampCalls;
                 if (ready != (r == 1)) {
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
                 std::printf("scan %d: %s\n", ++scans, t.scanSpec().c_str());
                 break;
             case 11:
-                s.calibrate();
+                s.calibrate(t.arg(0) == 2);
                 t.endCall();
                 std::printf("  calibration: ok\n");
                 break;

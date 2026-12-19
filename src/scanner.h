@@ -37,21 +37,22 @@ public:
     bool lamp(const LampRequest& req);
 
     // Calibration (Canon API 11, film adapter, full resolution): AFE gain/offset, white and
-    // black references, shading table downloaded to the scanner
-    void calibrate();
+    // black references, shading table downloaded to the scanner. With infrared, the references
+    // of the IR LED (kept apart from the lamp's; select the LED with lamp() first)
+    void calibrate(bool infrared = false);
 
     // Scan of an area of the film adapter. Coordinates and sizes in 1/2400 inch; resolutions
     // 75..2400 dpi. With exposure set, the gains are 4096 = 1.0 (master stretches the line time).
     struct ScanParams {
         unsigned xres = 2400, yres = 2400;
         unsigned x = 0, y = 0, width = 0, height = 0;
-        unsigned colourBits = 48;    // 24 or 48
+        unsigned colourBits = 48;    // 24 or 48 colour, 16 grey (green channel; IR scans)
         bool exposure = false;
         uint16_t master = 4096, red = 4096, green = 4096, blue = 4096;
     };
     void setParameters(const ScanParams& p);       // Canon API 9
     void startScan();                              // Canon API 12
-    size_t read(uint8_t* dst, size_t n);           // Canon API 13: RGB, 16-bit big-endian
+    size_t read(uint8_t* dst, size_t n);           // Canon API 13: RGB or grey, 16-bit big-endian
     void endScan(bool finished);
     unsigned scanPixels() const { return setup_.pixels; }
     unsigned scanLines() const { return setup_.lines; }
@@ -87,6 +88,8 @@ private:
     // lamp
     bool filmAdapterPresent();
     void filmLampOn();
+    void ledOn();
+    void lightOn() { irLed_ ? ledOn() : filmLampOn(); }
     bool checkFilmLampWarmup();
     bool lampWarmupStep(bool cancel);
     void lampPwmAdjust();
@@ -155,13 +158,17 @@ private:
     bool scanActive_ = false;        // calibration requested while a scan is set up
     bool skipHome_ = false;
     bool smoothShading_ = false;
-    int filmKind_ = 0;               // Canon 0x10067fbc..: 0 negative, 2 positive, 3 infrared
+    int filmKind_ = 0;               // Canon 0x10067ea0: 0 negative, 2 positive, 3 infrared
+    bool irLed_ = false;             // IR LED is the light of the current measurement (0x10067f88)
+    bool irPwmLater_ = true;         // IR scan lowers the LED PWM after 2 s, not at once (0x1001f924)
+    unsigned varosPwm_ = 0x29a;      // Canon 0x1001f928
+    uint32_t irOnMs_ = 0;            // when the IR scan's LED was switched on (Canon ms clock)
     float negGain_ = 1.0f;           // negative film: master gain from calibration
     uint8_t negAfe_[3] = {};         // negative film: AFE gain codes from calibration
     float negRatio_[3] = {};
     uint16_t agAfe_[3] = {4096, 4096, 4096};  // AG data AFE gains used with exposure
     struct ScanSetup {
-        unsigned mode = 2, xres = 0, yres = 0, x = 0, y = 0;
+        unsigned mode = 2, channels = 3, xres = 0, yres = 0, x = 0, y = 0;
         uint16_t pixels = 0, lines = 0, bits = 16;
         bool byPixelData = false, invert = false, film = true, exposure = false;
         uint16_t filmKind = 2;
@@ -180,13 +187,16 @@ private:
     } rd_;
     unsigned segBits_ = 16, segChannels_ = 3;  // scan format used by the RAM split
     std::vector<uint16_t> whiteRef_, blackRef_;
+    std::vector<uint16_t> irWhiteRef_, irBlackRef_;
     float afeRatio_[3] = {};
     uint8_t afeOffsets_[3] = {};
+    uint8_t irAfeOffsets_[3] = {}, irAfeGain_[3] = {};  // AFE settings for the IR LED
 
     // values the scanner keeps in its RAM (Canon "ini"): positions and lamp PWM
     uint16_t ini_[5] = {};      // [0] ? [1] film shading offset [2] home to lock [3] ? [4] film base
     // lamp state machine (Canon API 7 / lamp_warmup_procedure)
     bool sourceIsFilm_ = false;      // current source selected by API 7
+    bool scanEnded_ = false;         // a scan ran to its end (Canon 0x10048cfc, set by EndScan)
     bool justInitialized_ = true;    // first lamp call after initialisation only reports warming
     bool warming_ = false;
     bool warmChecked_ = false;

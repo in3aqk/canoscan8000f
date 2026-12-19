@@ -117,8 +117,8 @@ const char* cs_error(cs_scanner* s) { return s->error.c_str(); }
 int cs_error_code(cs_scanner* s) { return s->code; }
 void cs_cancel(cs_scanner* s) { s->usb->cancel = true; }
 
-int cs_lamp(cs_scanner* s, int film_type) {
-    return guard(s, [&] { return s->scanner->lamp({true, false, uint8_t(film_type)}) ? 1 : 0; });
+int cs_lamp(cs_scanner* s, int film_type, int infrared) {
+    return guard(s, [&] { return s->scanner->lamp({true, infrared != 0, uint8_t(film_type)}) ? 1 : 0; });
 }
 
 int cs_set_scan(cs_scanner* s, unsigned xres, unsigned yres, unsigned x, unsigned y, unsigned width,
@@ -143,9 +143,9 @@ int cs_set_scan(cs_scanner* s, unsigned xres, unsigned yres, unsigned x, unsigne
     });
 }
 
-int cs_calibrate(cs_scanner* s) {
+int cs_calibrate(cs_scanner* s, int infrared) {
     return guard(s, [&] {
-        s->scanner->calibrate();
+        s->scanner->calibrate(infrared != 0);
         return 0;
     });
 }

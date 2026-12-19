@@ -28,18 +28,20 @@ const char* cs_error(cs_scanner* s);
 int cs_error_code(cs_scanner* s);
 void cs_cancel(cs_scanner* s);
 
-/* Film adapter lamp: 1 = ready, 0 = still warming up (call again in about a second). */
-int cs_lamp(cs_scanner* s, int film_type);
+/* Film adapter light: 1 = ready, 0 = still warming up (call again in about a second).
+   infrared: the IR LED instead of the lamp (for dust maps); then calibrate with infrared = 1. */
+int cs_lamp(cs_scanner* s, int film_type, int infrared);
 
-/* Scan set-up. bits: 24 or 48. exposure: gains with 4096 = 1.0. */
+/* Scan set-up. bits: 24 or 48 colour, 16 grey. exposure: gains with 4096 = 1.0. */
 int cs_set_scan(cs_scanner* s, unsigned xres, unsigned yres, unsigned x, unsigned y,
                 unsigned width, unsigned height, unsigned bits, int exposure,
                 unsigned master, unsigned red, unsigned green, unsigned blue);
-int cs_calibrate(cs_scanner* s);
+int cs_calibrate(cs_scanner* s, int infrared);
 int cs_start(cs_scanner* s);
 unsigned cs_scan_pixels(cs_scanner* s);
 unsigned cs_scan_lines(cs_scanner* s);
-/* Image bytes: R G B per pixel, 16-bit samples big-endian. Returns bytes read or -1. */
+/* Image bytes: R G B per pixel (grey: one sample), 16-bit samples big-endian.
+   Returns bytes read or -1. */
 long cs_read(cs_scanner* s, uint8_t* buf, size_t n);
 int cs_end(cs_scanner* s);
 

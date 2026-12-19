@@ -133,6 +133,11 @@ public:
     void ccdReset(uint8_t start, uint8_t end) { byte(0x52, start); byte(0x53, end); }
     void ccdClamp(uint8_t start, uint8_t end) { byte(0x54, start); byte(0x55, end); }
     void varos(bool on) { flag(0x60, 0, on); }
+    void irPwm(unsigned varos, unsigned ir) {
+        byte(0x61, varos & 0xff);
+        byte(0x62, ir & 0xff);
+        byte(0x63, ((ir >> 4) & 0x30) | ((varos >> 8) & 3));
+    }
     void ir(bool on) { flag(0x60, 1, on); }
     void clock(unsigned v) { field(0x60, 4, 2, v); }
     void afeClamp(bool on) { flag(0x60, 7, on); }

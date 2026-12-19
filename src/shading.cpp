@@ -18,7 +18,7 @@ int afeGainCode(double ratio) {
 }  // namespace
 
 // si_GetOpticalResShading(source, resolution) for the film adapter at full resolution
-void Scanner::calibrate() {
+void Scanner::calibrate(bool infrared) {
     const unsigned res = 2400;
     waitCarriageAtHome();
     res2400_ = res == 2400;
@@ -29,14 +29,26 @@ void Scanner::calibrate() {
         halfRes_ = true;
         quarterRes_ = false;
     }
+    irLed_ = false;
+    irPwmLater_ = false;
     film_ = true;
+    if (infrared) {
+        ledOn();
+        irLed_ = true;
+        filmKind_ = 3;
+        loadRefPositions();  // get_ref_position
+        writeIni();
+    } else {
+        filmKind_ = 0;
+    }
     std::vector<uint16_t> white, black;
     shadingData(true, white);
     shadingData(false, black);
     std::vector<uint8_t> table = shadingTable(white, black);
     a_.ramWrite(0xffffff, table);
-    whiteRef_ = std::move(white);
-    blackRef_ = std::move(black);
+    (infrared ? irWhiteRef_ : whiteRef_) = std::move(white);
+    (infrared ? irBlackRef_ : blackRef_) = std::move(black);
+    irLed_ = false;
 
     skipHome_ = false;
     a_.autoGoHome(true);
@@ -102,13 +114,26 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
         afeOffset(setup_.xres < 0x259 ? 600 : 0x4b0);
         period = unsigned(motor_.period);
     }
+    if (irLed_) {
+        // the IR LED is dimmer: longer line time
+        period = 0xd200;
+        a_.lineTime(0x14);
+        a_.processTime(0x14);
+        a_.baseTime(0xa8);
+        a_.flag(0x01, 2, true);  // normal shift
+        a_.dummyPixels(0, 0, 0);
+    }
     shadingFlagsOff();
     a_.analogReduce(false);
     if (!skipHome_) waitCarriageAtHome();
     if (white) {
         readIni();
-        filmLampOn();
-        a_.lampPwm(filmPwm_, 0);
+        if (irLed_) {
+            ledOn();
+        } else {
+            filmLampOn();
+            a_.lampPwm(filmPwm_, 0);
+        }
         afeGain();
         if (!halfRes_)
             afeOffset(0x4b0);
@@ -178,7 +203,7 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
         // white reference of the film adapter: the carriage moves over the adapter's window
         motor_.period = int(period);
         readIni();
-        motor_.speed = res2400_ ? 6.0f : 2.0f;
+        motor_.speed = irLed_ ? 12.0f : res2400_ ? 6.0f : 2.0f;
         buildScanMotorTables(600, ini_[4] >> 1);
         a_.skipLine(3);
     }
@@ -186,7 +211,7 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
     a_.scanMotorStep((!film_ || skipHome_) ? 0 : 1);
     if (noLockSensor_) a_.scanMotorStep(1);
     if (white)
-        filmLampOn();
+        lightOn();
     else
         allLampsOff();
     a_.colourMode(1);
@@ -218,7 +243,7 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
                 ch[c][base + p] = uint16_t(line[o] << 8 | line[o + 1]);
             }
     }
-    filmLampOn();
+    lightOn();
 
     unsigned first = 0, count = kLines;
     if (white) {
@@ -363,8 +388,14 @@ void Scanner::afeGain() {
     a_.ccdMode(0);
     ccdSetting(0);
     a_.scanMotorStep(1);
-    a_.firstPixel(0);
-    a_.pixelCount(0x2968);
+    if (irLed_) {
+        // the LED lights only the middle of the line
+        a_.firstPixel(0x1086);
+        a_.pixelCount(0x758);
+    } else {
+        a_.firstPixel(0);
+        a_.pixelCount(0x2968);
+    }
     a_.fbfx(3);
     a_.motorDir(false);
     defaultAfeGain();
@@ -374,14 +405,17 @@ void Scanner::afeGain() {
         delayMs(500);
         m = measureLine();
     }
-    bool dark = m.max[0] < 8 && m.max[1] < 8 && m.max[2] < 8;
+    bool dark = !irLed_ && m.max[0] < 8 && m.max[1] < 8 && m.max[2] < 8;
+    const float target = irLed_ ? 120.0f : 210.0f;
     int code[3];
     float r[3];
     for (int c = 0; c < 3; ++c) {
-        r[c] = 210.0f / float(m.max[c]);
+        r[c] = target / float(m.max[c]);
         code[c] = afeGainCode(double(r[c]));
     }
-    if (film_) {
+    if (irLed_)
+        for (int c = 0; c < 3; ++c) irAfeGain_[c] = uint8_t(code[c]);
+    if (film_ && !irLed_) {
         // negative film: gains relative to the least amplified of R and G (Canon ignores B here)
         for (int c = 0; c < 3; ++c) afeRatio_[c] = r[c];
         float pf = double(r[0]) <= double(r[1]) ? r[0] : r[1];
@@ -489,8 +523,10 @@ void Scanner::afeOffset(unsigned res) {
     }
     for (int c = 0; c < 3; ++c) a_.afe(uint8_t(0x20 + c), uint8_t(val[c]));
     for (int c = 0; c < 3; ++c) afeOffsets_[c] = uint8_t(val[c]);
+    if (irLed_ || (film_ && filmKind_ == 3))
+        for (int c = 0; c < 3; ++c) irAfeOffsets_[c] = uint8_t(val[c]);
     lampSelected_ = false;
-    if (!scanActive_) filmLampOn();
+    if (!scanActive_) lightOn();
     a_.scan(false);
     a_.fbfx(0);
 }

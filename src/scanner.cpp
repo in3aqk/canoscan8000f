@@ -18,6 +18,8 @@ Scanner::Scanner(Asic& asic, const CanonData& data) : a_(asic), d_(data) {
     lampSelected_ = d_.u32(0x1001f930) != 0;
     flatbedPwm_ = d_.u16(0x1001f934);
     filmPwm_ = d_.u16(0x1001f936);
+    irPwmLater_ = d_.u32(0x1001f924) != 0;
+    varosPwm_ = d_.u16(0x1001f928);
 }
 
 void Scanner::fail(const std::string& what, int code) {

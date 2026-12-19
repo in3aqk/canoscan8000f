@@ -45,7 +45,7 @@ ReplayTransport::ReplayTransport(const std::string& dir) : bin_(dir + "/bulk_in.
     std::string line;
     while (std::getline(f, line)) {
         std::string k = str(line, "k");
-        if (!isUsb(k) && k != "fn" && k != "t" && k != "api" && k != "ret" && k != "scan" && k != "sleep") continue;
+        if (!isUsb(k) && k != "fn" && k != "t" && k != "api" && k != "ret" && k != "scan" && k != "sleep" && k != "lamp") continue;
         Event e;
         e.k = k;
         e.f = k == "scan" ? str(line, "spec") : str(line, "f");
@@ -58,6 +58,7 @@ ReplayTransport::ReplayTransport(const std::string& dir) : bin_(dir + "/bulk_in.
         e.off = num(line, "off");
         e.err = num(line, "err");
         if (k == "sleep") e.v = num(line, "ms");
+        if (k == "lamp") e.v = line.find("\"ir\":true") != std::string::npos;
         if (k == "api") {
             size_t a = line.find("\"args\": [");
             if (a == std::string::npos) a = line.find("\"args\":[");
@@ -92,6 +93,7 @@ bool ReplayTransport::beginCall(int api, bool skipOthers) {
         while (pos_ < ev_.size() && ev_[pos_].k != "api") {
             if (isUsb(ev_[pos_].k)) mismatch("USB traffic outside an API call");
             if (ev_[pos_].k == "scan") spec_ = ev_[pos_].f;
+            if (ev_[pos_].k == "lamp") lampIr_ = ev_[pos_].v == 1;
             ++pos_;
         }
         if (pos_ >= ev_.size()) return false;

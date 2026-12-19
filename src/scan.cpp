@@ -19,17 +19,20 @@ int afeGainCode(double ratio) {
 
 // SetParameter + SetScanCondition: the scan set-up as Canon's driver keeps it
 void Scanner::setParameters(const ScanParams& p) {
-    if (p.colourBits != 24 && p.colourBits != 48) throw ScanError("only 24/48-bit colour supported", 0x97);
+    if (p.colourBits != 24 && p.colourBits != 48 && p.colourBits != 16)
+        throw ScanError("only 24/48-bit colour and 16-bit grey supported", 0x97);
     ScanSetup& s = setup_;
     s = ScanSetup{};
-    s.mode = 2;
+    const bool grey = p.colourBits == 16;
+    s.mode = grey ? 1 : 2;
+    s.channels = grey ? 1 : 3;
     s.xres = p.xres;
     s.yres = p.yres;
     s.x = p.x;
     s.y = p.y;
     s.pixels = uint16_t(unsigned(p.width) * p.xres / 2400);
     s.lines = uint16_t(unsigned(p.height) * p.yres / 2400);
-    s.bits = uint16_t(p.colourBits / 3);
+    s.bits = uint16_t(grey ? 16 : p.colourBits / 3);
     s.invert = false;
     s.film = sourceIsFilm_;
     s.filmKind = uint16_t(lampMode_);
@@ -71,9 +74,13 @@ void Scanner::startScan() {
     }
     film_ = s.film;
     if (film_) filmKind_ = s.filmKind;
-    if (film_ && filmKind_ == 3) throw ScanError("infrared scanning not supported yet", 0x97);
-    if (whiteRef_.empty()) throw ScanError("calibrate before scanning", 0xfc);
-    std::vector<uint16_t> white = whiteRef_, black = blackRef_;
+    const bool ir = film_ && filmKind_ == 3;
+    if (ir) {
+        loadRefPositions();  // get_ref_position
+        writeIni();
+    }
+    if ((ir ? irWhiteRef_ : whiteRef_).empty()) throw ScanError("calibrate before scanning", 0xfc);
+    std::vector<uint16_t> white = ir ? irWhiteRef_ : whiteRef_, black = ir ? irBlackRef_ : blackRef_;
     white.resize(0x1f400 / 2, 0);
     black.resize(0x1f400 / 2, 0);
     checkCarriageAtLock();
@@ -85,7 +92,7 @@ void Scanner::startScan() {
     }
     scanActive_ = false;  // value left by the previous scan's end
     if (!halfRes_) {
-        if (xres == 1200) scanShading(1200, white, black);
+        if (xres == 1200 || ir) scanShading(xres, white, black);
     } else {
         scanShading(600, white, black);
     }
@@ -94,8 +101,12 @@ void Scanner::startScan() {
 
     lampSelected_ = false;
     readIni();
-    filmLampOn();
-    a_.lampPwm(filmPwm_, 0);
+    if (ir) {
+        ledOn();
+    } else {
+        filmLampOn();
+        a_.lampPwm(filmPwm_, 0);
+    }
     lampSelected_ = true;
     int pos = (int(ini_[1]) + int(int16_t(ini_[2]))) / 2;
     const int iniX = int(int16_t(ini_[0]));
@@ -117,6 +128,13 @@ void Scanner::startScan() {
         gb = float(s.expB) / 4096.0f;
     } else if (filmKind_ == 0) {
         g = gr = gg = gb = negGain_;
+    } else if (ir) {
+        g = gr = gg = gb = 2.5f;
+        if (!irPwmLater_) {
+            varosPwm_ = 0x15e;
+            a_.irPwm(varosPwm_, 0x29a);
+        }
+        irOnMs_ = msOf(ticks());
     } else {
         g = gr = gg = gb = 1.0f;
     }
@@ -159,8 +177,15 @@ void Scanner::startScan() {
     a_.dummyPixels((dumR >> 4) & 0xffff, (dumG >> 4) & 0xffff, (dumB >> 4) & 0xffff);
 
     scanActive_ = false;
-    if (filmKind_ != 0 && xres < 0x259 && !s.exposure) afeOffset(600);
-    if (!s.exposure && filmKind_ == 0) {
+    if (filmKind_ != 0 && xres < 0x259 && !s.exposure) {
+        irLed_ = ir;
+        afeOffset(600);
+        irLed_ = false;
+    }
+    if (ir) {
+        for (int c = 0; c < 3; ++c) a_.afe(uint8_t(0x20 + c), irAfeOffsets_[c]);
+        for (int c = 0; c < 3; ++c) a_.afe(uint8_t(0x28 + c), irAfeGain_[c]);
+    } else if (!s.exposure && filmKind_ == 0) {
         a_.afe(0x28, negAfe_[0]);
         a_.afe(0x29, negAfe_[1]);
         a_.afe(0x2a, negAfe_[2]);
@@ -173,7 +198,7 @@ void Scanner::startScan() {
         scanActive_ = true;
     }
     // Canon keeps the AFE gain ratios in its AG data; an exposure scan reuses them
-    if (!s.exposure)
+    if (!s.exposure && !ir)
         for (int c = 0; c < 3; ++c)
             agAfe_[c] = uint16_t(int16_t(4096.0f * (filmKind_ == 0 ? negRatio_[c] : afeRatio_[c])));
     if (scanActive_) {
@@ -244,7 +269,12 @@ void Scanner::startScan() {
     a_.forwardSteps(step);
     a_.backwardSteps(step);
     for (int i = 0; i < 3; ++i) a_.digitalGain(0x400);
-    a_.colourMode(1);
+    if (s.mode == 1) {
+        a_.colourMode(2);           // grey
+        a_.field(0x05, 6, 2, 1);    // from the green channel
+    } else {
+        a_.colourMode(1);
+    }
     a_.flag(0x01, 3, true);             // white shading
     a_.flag(0x01, 4, true);             // black shading
     a_.flag(0x01, 7, s.bits != 16);     // second gamma
@@ -259,6 +289,15 @@ void Scanner::startScan() {
         a_.vs(4);
     }
     identityColourMatrix();
+    if (ir && irPwmLater_) {
+        // the LED settles for 2 s after switching on before its PWM is lowered
+        for (unsigned i = 0; i < 200; ++i) {
+            if (kTickMs * double(ticks()) - double(irOnMs_) > 2000.0) break;
+            delayMs(10);
+        }
+        varosPwm_ = 0x15e;
+        a_.irPwm(varosPwm_, 0x29a);
+    }
     a_.fbfx(yres < 0x4b0 ? 2 : 0);
     a_.ledActive(true);
     a_.scan(true);
@@ -266,7 +305,7 @@ void Scanner::startScan() {
 
     // read-out state (Canon: AllocateScanBuffer, readline)
     rd_ = Reader{};
-    rd_.lineBytes = s.packBytes * 3;
+    rd_.lineBytes = s.packBytes * s.channels;
     unsigned cap = std::min(0x100000u, s.packBytes * (unsigned(s.lines) >> 3));
     rd_.groupBytes = rd_.lineBytes * (cap / rd_.lineBytes);
     if (rd_.groupBytes == 0) throw ScanError("scan too short", 0x98);
@@ -297,11 +336,12 @@ void Scanner::getOneLine(std::vector<uint16_t> (&ch)[3]) {
         uint16_t hi = nextByte();
         return uint16_t(hi << 8 | nextByte());
     };
+    const int nc = int(setup_.channels);
     if (!planar_) {
         for (unsigned i = 0; i < n; ++i)
-            for (int c = 0; c < 3; ++c) ch[c][i] = sample();
+            for (int c = 0; c < nc; ++c) ch[c][i] = sample();
     } else {
-        for (int c = 0; c < 3; ++c)
+        for (int c = 0; c < nc; ++c)
             for (unsigned i = 0; i < n; ++i) ch[c][i] = sample();
     }
 }
@@ -362,7 +402,7 @@ size_t Scanner::read(uint8_t* dst, size_t n) {
             for (size_t l = 0; l < bytes / rd_.lineBytes; ++l) {
                 readLine(px);
                 for (unsigned i = 0; i < setup_.pixels; ++i)
-                    for (int c = 0; c < 3; ++c) {
+                    for (int c = 0; c < int(setup_.channels); ++c) {
                         rd_.out.push_back(uint8_t(px[c][i]));
                         if (setup_.bits == 16) rd_.out.push_back(uint8_t(px[c][i] >> 8));
                     }
@@ -396,9 +436,15 @@ void Scanner::endScan(bool finished) {
     a_.vs(0);
     a_.vss(0);
     a_.vh(0);
+    irPwmLater_ = true;
+    varosPwm_ = 0x29a;
+    lampSelected_ = false;
+    if (film_ && filmKind_ == 3) filmLampOn();  // back to the lamp after an IR scan
+    lampSelected_ = true;
     rd_.ring[0].clear();
     rd_.ring[1].clear();
     rd_.ring[2].clear();
+    if (finished) scanEnded_ = true;  // EndScan
 }
 
 // CalculateShadingData: shading table for the scan resolution from the full-resolution references
