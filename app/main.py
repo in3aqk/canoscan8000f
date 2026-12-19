@@ -601,6 +601,21 @@ class App:
         return patch
 
     @staticmethod
+    def _looks_negative(results):
+        """Colour negative film: even the thinnest parts (film base) are strongly orange.
+        Slides have near-neutral highlights. Brightest 1% inside the frames, B/R and G/R."""
+        votes = 0
+        for w, h, d in results:
+            a = np.frombuffer(d, '>u2').reshape(h, w, 3)[h // 20:h - h // 20:2, w // 20:w - w // 20:2]
+            a = a.reshape(-1, 3).astype(np.float32)
+            if len(a) < 100:
+                continue
+            lum = a.sum(1)
+            m = a[lum >= np.percentile(lum, 99)].mean(0)
+            votes += 1 if (m[2] < 0.35 * m[0] and m[1] < 0.65 * m[0]) else -1
+        return votes > 0
+
+    @staticmethod
     def _negative_levels(results, frames, margin_mm, xdpi, ydpi):
         """Roll-wide per-channel film base (hi) and densest point (lo), so every frame of the
         batch gets the same inversion. hi comes from the whole crops (gaps between frames are bare
@@ -621,6 +636,7 @@ class App:
         return hi + 1, np.minimum(lo + 1, hi * 0.9)
 
     def _do_scan(self, frames, o, status, progress, cancel):
+        stamp = time.strftime('%Y%m%d_%H%M%S')  # one date_time for the whole batch
         os.makedirs(o['outdir'], exist_ok=True)
         xdpi, ydpi, fdpi = o['res']
         negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW)
@@ -642,6 +658,10 @@ class App:
             ir_results = self.scanner.scan_regions(
                 regions, xdpi, 'ir', status=lambda s: status('Infrared: ' + s),
                 progress=progress, cancel=cancel, bits=16, ydpi=ydpi)
+        if o['film'] == FILM_POSITIVE and o['source'] == 'film' and self._looks_negative(results):
+            self.events.put(('warn', 'These frames look like colour negatives (orange film base), '
+                                     'but Film is set to "Positive (slides)": they are saved '
+                                     'uninverted. Choose "Colour negative" and scan again.'))
         neg_levels = None
         if o['film'] == FILM_NEGATIVE:
             status('Measuring film base…')
@@ -684,7 +704,8 @@ class App:
                 a = a[:, ::-1]
             a16 = np.clip(a + 0.5, 0, 65535).astype(np.uint16)
             del a
-            path = self._next_path(o['outdir'], o['prefix'], FILE_TYPES[o['ftype']])
+            path = self._next_path(o['outdir'], o['prefix'], stamp,
+                                   n if len(results) > 1 else 0, FILE_TYPES[o['ftype']])
             if o['ftype'] == 'TIFF 16 bit':
                 tifffile.imwrite(path, a16, photometric='rgb', resolution=(fdpi, fdpi),
                                  resolutionunit='INCH', software='canoscan8000f')
@@ -700,13 +721,14 @@ class App:
         self.events.put(('done', 'Done: %d file(s) in %s' % (len(saved), o['outdir'])))
 
     @staticmethod
-    def _next_path(d, prefix, ext):
-        """[prefix_]YYYYMMDD_HHMMSS.ext, with _2, _3… for files saved in the same second."""
+    def _next_path(d, prefix, stamp, frame, ext):
+        """[prefix_]YYYYMMDD_HHMMSS[_NN].ext: date and time of the batch, NN = frame number
+        (from 01, sorts in order) when the batch has more than one frame."""
         prefix = ''.join('_' if ch in '/:\\' else ch for ch in prefix.strip())
-        stem = (prefix + '_' if prefix else '') + time.strftime('%Y%m%d_%H%M%S')
+        stem = (prefix + '_' if prefix else '') + stamp + ('_%02d' % frame if frame else '')
         p, i = os.path.join(d, stem + ext), 2
-        while os.path.exists(p):
-            p = os.path.join(d, '%s_%d%s' % (stem, i, ext))
+        while os.path.exists(p):  # same batch second already used: never overwrite
+            p = os.path.join(d, '%s-%d%s' % (stem, i, ext))
             i += 1
         return p
 
