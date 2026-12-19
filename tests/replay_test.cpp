@@ -49,6 +49,16 @@ int main(int argc, char** argv) {
                 break;
             }
         }
+        if (t.peekNextApi() == 9) {  // SetParameter: no USB traffic
+            t.beginCall(9);
+            t.endCall();
+        }
+        if (t.peekNextApi() == 11) {
+            t.beginCall(11);
+            s.calibrate();
+            t.endCall();
+            std::printf("calibration: ok (%zu transfers)\n", t.matched());
+        }
         std::printf("next API: %d\n", t.peekNextApi());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "call %d: %s\n", calls, e.what());

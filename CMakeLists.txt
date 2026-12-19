@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
 
-add_library(cs8000f STATIC src/gl640.cpp src/canon_data.cpp src/asic.cpp src/scanner.cpp src/lamp.cpp src/motor.cpp)
+add_library(cs8000f STATIC src/gl640.cpp src/canon_data.cpp src/asic.cpp src/scanner.cpp src/lamp.cpp src/motor.cpp src/shading.cpp)
 target_include_directories(cs8000f PUBLIC src)
 target_link_libraries(cs8000f PUBLIC PkgConfig::LIBUSB)
 

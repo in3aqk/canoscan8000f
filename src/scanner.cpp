@@ -64,10 +64,12 @@ void Scanner::initialParameters() {
     uint8_t conn = 0;
     a_.transport().controlIn(0x8e, 0, &conn, 1);
     uint8_t v = 4;
-    if (conn != 1) a_.transport().controlOut(0x8c, 0x10, &v, 1);  // USB 2.0
+    usb2_ = conn != 1;
+    if (usb2_) a_.transport().controlOut(0x8c, 0x10, &v, 1);
     a_.transport().controlOut(0x8c, 0x10, &v, 1);
     v = 0x0f;
     a_.transport().controlOut(0x8c, 0x01, &v, 1);
+    noLockSensor_ = true;
     a_.d1m(false);
     a_.vf(0);
     a_.vs(0);

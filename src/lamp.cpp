@@ -375,7 +375,7 @@ void Scanner::oneLineScanStart(unsigned firstPixel, unsigned pixels, bool defaul
     a_.flag(0x01, 2, true);  // normal shift
     a_.dummyPixels(0, 0, 0);
     a_.analogReduce(false);
-    motor_.doubleStep = false;
+    halfRes_ = false;
     a_.baseTime(0xa8);
     a_.lineTime(8);
     a_.processTime(8);

@@ -27,7 +27,7 @@ void markLast(std::vector<uint8_t>& t) { t[t.size() - 4] |= 0x80; }
 
 void Scanner::buildScanMotorTables(unsigned dpi, unsigned steps) {
     const MotorState& m = motor_;
-    const unsigned div = m.fastRamp ? 2 : 1;
+    const unsigned div = quarterRes_ ? 2 : 1;
     double speed = m.speed;
     if (m.doubleStep) speed = float(speed * 2.0);
 

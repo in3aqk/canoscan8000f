@@ -36,6 +36,10 @@ public:
     };
     bool lamp(const LampRequest& req);
 
+    // Calibration (Canon API 11, film adapter, full resolution): AFE gain/offset, white and
+    // black references, shading table downloaded to the scanner
+    void calibrate();
+
     bool filmMode() const { return film_; }
 
     // Canon's preferences file with the carriage reference positions (CNQ2403w.shd format),
@@ -48,7 +52,6 @@ public:
         float speed = 1.0f;      // deceleration table scale
         bool doubleStep = false; // half-step motor mode (Canon flag at 0x10067e98)
         bool halfPeriod = false; // halves the scan period (Canon flag at 0x10067f80)
-        bool fastRamp = false;   // ramp table entries divided by 2 (Canon flag at 0x1001c6e8)
     } motor_;
     void buildScanMotorTables(unsigned dpi, unsigned steps);
 
@@ -87,7 +90,16 @@ private:
     void ccdSetting(int mode);
     void defaultAfeGain();
     void identityColourMatrix();
-    void waitIdleAtHome();
+    // calibration
+    void checkCarriageAtLock();
+    void allLampsOff();
+    void shadingFlagsOff();
+    void shadingData(bool white, std::vector<uint16_t>& out);
+    void smoothShading(std::vector<uint16_t>& d, unsigned pixels);
+    std::vector<uint8_t> shadingTable(const std::vector<uint16_t>& white, const std::vector<uint16_t>& black);
+    void setRamSegment(unsigned pixels, unsigned lines);
+    void afeGain();
+    void afeOffset(unsigned res);
     void detectCarriageUnlock();
     void delayMs(unsigned ms) { a_.transport().sleepMs(ms); }
     uint32_t ticks() { return a_.transport().ticks(); }
@@ -112,6 +124,21 @@ private:
     unsigned lampOffCount_ = 12;
     bool unlockChecked_ = false;
     bool lampSelected_ = false;      // Canon flag 0x1001f930
+    bool noLockSensor_ = false;      // set by initialisation: the lock sensor is never polled
+    bool usb2_ = false;              // high-speed link: image data comes R,G,B per pixel
+    bool planar_ = true;             // image data line by line per channel (Canon 0x1001f92c)
+    // resolution class of the current calibration / scan
+    bool res2400_ = false;           // full optical resolution (CCD in 4800-pixel mode)
+    bool halfRes_ = false;           // < 1200 dpi (Canon 0x10067e9c)
+    bool quarterRes_ = false;        // < 600 dpi (Canon 0x10067fb0)
+    bool scanActive_ = false;        // calibration requested while a scan is set up
+    bool skipHome_ = false;
+    bool smoothShading_ = false;
+    int irMode_ = 0;
+    unsigned segBits_ = 16, segChannels_ = 3;  // scan format used by the RAM split
+    std::vector<uint16_t> whiteRef_, blackRef_;
+    float afeRatio_[3] = {};
+    uint8_t afeOffsets_[3] = {};
 
     // values the scanner keeps in its RAM (Canon "ini"): positions and lamp PWM
     uint16_t ini_[5] = {};      // [0] ? [1] film shading offset [2] home to lock [3] ? [4] film base
