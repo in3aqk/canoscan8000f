@@ -118,7 +118,8 @@ class NativeDriver:
 
     def lamp(self, source, film_byte):
         if source not in ('film', 'ir'):
-            raise ScanError('the native driver supports the film adapter only')
+            raise ScanError('the native driver does not support the flatbed yet: '
+                            'choose "Film / slides (lid lamp)"')
         ir = 1 if source == 'ir' else 0
         return self._check('lamp', self._blocking(lambda: self.lib.cs_lamp(self.h, film_byte, ir))) == 1
 
@@ -280,10 +281,20 @@ class Scanner:
         self.lock = threading.Lock()
 
     # ------------------------------------------------------------ base
-    def connect(self, status=lambda s: None):
+    def connect(self, status=lambda s: None, source='film'):
+        """The native driver does the film adapter; the flatbed still needs Canon's library
+        in the emulator (or CS8000F_DRIVER=emu for everything)."""
         status('Opening and initializing scanner…')
-        kind = os.environ.get('CS8000F_DRIVER', 'native')
-        self.drv = (EmuDriver if kind == 'emu' else NativeDriver)(self._log)
+        if os.environ.get('CS8000F_DRIVER') == 'emu' or source == 'flatbed':
+            try:
+                self.drv = EmuDriver(self._log)
+            except ImportError as e:
+                raise ScanError('Flatbed scanning is not in the native driver yet: it needs the '
+                                'emulator (Canon driver files and the unicorn package, see '
+                                'README), which is not available here (%s). For film choose '
+                                '"Film / slides (lid lamp)".' % e)
+        else:
+            self.drv = NativeDriver(self._log)
 
     def _drop(self):
         """Abbandona la sessione dopo un errore: alla prossima scansione si riapre."""
@@ -324,8 +335,12 @@ class Scanner:
         """Una passata del carrello su area=(x, y, w, h). on_rows(first_line, data, nlines, bpl)
         riceve blocchi di righe. Ritorna (x, y, pixel per riga, righe) effettivi."""
         with self.lock:
+            if self.connected and (source == 'flatbed') != isinstance(self.drv, EmuDriver) \
+                    and os.environ.get('CS8000F_DRIVER') != 'emu':
+                self.close()  # switch between native (film) and emulator (flatbed)
+                self.source = None
             if not self.connected:
-                self.connect(status)
+                self.connect(status, source)
             drv = self.drv
             drv.cancel_check = cancel
             try:
