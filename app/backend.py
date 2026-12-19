@@ -43,6 +43,10 @@ class Cancelled(Exception):
     pass
 
 
+class ScanStalled(ScanError):
+    pass
+
+
 class Scanner:
     """Sessione con lo scanner. Tutti i metodi sono bloccanti: chiamarli da un thread di lavoro."""
 
@@ -74,6 +78,16 @@ class Scanner:
         self._check('initialize', emu.api(API_INIT, timeout_s=300))
         self._param = emu.alloc(0x40)
         self._lamp = emu.alloc(16)
+
+    def _drop(self):
+        """Abbandona l'emulatore senza parlare con la libreria (stato interno non affidabile)."""
+        if self.emu:
+            try:
+                self.emu.backend.close()
+            except Exception:
+                pass
+            self.emu = None
+            self.source = None
 
     @property
     def connected(self):
@@ -115,6 +129,8 @@ class Scanner:
 
     # ------------------------------------------------------------ scansione
     CHUNK_LINES = 32  # righe lette per chiamata al driver (meno chiamate all'emulatore)
+    STALL_S = 60      # senza dati per tanto durante la lettura: lo scanner ha interrotto
+    GROUP_GAP = 15 * UNITS / 25.4   # colonne di fotogrammi piu' distanti: passate separate
 
     def _scan_stream(self, area, dpi, ydpi, bits, source, on_rows, status, progress, cancel):
         """Una passata del carrello su area=(x, y, w, h). on_rows(first_line, data, nlines, bpl)
@@ -143,14 +159,32 @@ class Scanner:
                 self._check('gain', emu.api(API_SET_GAIN, g))
                 emu.free(g)
             self._check('parameters', emu.api(API_SETPARAM, self._param))
-            status('Calibrating…')
-            self._check('calibration', emu.api(API_SHADING, 1 if source == 'film' else 0,
-                                                timeout_s=600))
-            status('Starting scan…')
-            self._check('start', emu.api(API_START, timeout_s=600))
+            # da qui ogni attesa nella libreria e' interrompibile
+            reading = [False]
+
+            def abort_check():
+                if cancel():
+                    raise Cancelled()
+                if reading[0] and time.time() - emu.last_bulk > self.STALL_S:
+                    raise ScanStalled('the scanner stopped sending data (no data for %d s): '
+                                      'the scan was aborted by the scanner' % self.STALL_S)
+            emu.abort_check = abort_check
+            aborted = True
+            try:
+                status('Calibrating…')
+                self._check('calibration', emu.api(API_SHADING, 1 if source == 'film' else 0,
+                                                    timeout_s=600))
+                status('Starting scan…')
+                self._check('start', emu.api(API_START, timeout_s=600))
+            except (Cancelled, ScanStalled):
+                emu.abort_check = None
+                self._drop()
+                raise
             bpl = px * (6 if bits == 48 else 3)
             buf = emu.alloc(bpl * self.CHUNK_LINES)
             try:
+                emu.last_bulk = time.time()
+                reading[0] = True
                 i = 0
                 while i < lines:
                     if cancel():
@@ -162,9 +196,16 @@ class Scanner:
                     i += n
                     progress(i / lines)
                     status('Scanning %d×%d dpi: line %d of %d' % (dpi, ydpi, i, lines))
+                aborted = False
             finally:
-                emu.api(API_END, timeout_s=120)
-                emu.free(buf)
+                emu.abort_check = None
+                if aborted:
+                    # la libreria e' rimasta a meta' di una chiamata: si butta l'emulatore e alla
+                    # prossima scansione si riapre lo scanner (InitializeScanner riporta a casa)
+                    self._drop()
+                else:
+                    emu.api(API_END, timeout_s=120)
+                    emu.free(buf)
             return x, y, px, lines
 
     def scan(self, area, dpi, source='film', status=lambda s: None, progress=lambda f: None,
@@ -179,8 +220,32 @@ class Scanner:
 
     def scan_regions(self, regions, dpi, source='film', status=lambda s: None,
                      progress=lambda f: None, cancel=lambda: False, bits=48, ydpi=None):
-        """Scansiona piu' aree in UNA sola passata del carrello (l'area che le contiene tutte)
-        e ritaglia ciascuna mentre le righe arrivano. Ritorna [(larghezza, altezza, bytes)]."""
+        """Scansiona piu' aree con il minimo di passate del carrello: le aree che stanno nella
+        stessa colonna (orizzontalmente vicine) vanno in una sola passata. Cosi' un riquadro
+        isolato non allarga la passata degli altri (righe larghe = lente da leggere).
+        Ritorna [(larghezza, altezza, bytes)] nell'ordine di regions."""
+        order = sorted(range(len(regions)), key=lambda i: regions[i][0])
+        groups = []
+        for i in order:
+            x, _, w, _ = regions[i]
+            if groups and x <= groups[-1][0] + self.GROUP_GAP:
+                groups[-1][0] = max(groups[-1][0], x + w)
+                groups[-1][1].append(i)
+            else:
+                groups.append([x + w, [i]])
+        res = [None] * len(regions)
+        for g, (_, idx) in enumerate(groups):
+            tag = ('[pass %d/%d] ' % (g + 1, len(groups))) if len(groups) > 1 else ''
+            out = self._scan_one_pass([regions[i] for i in idx], dpi, source,
+                                      lambda s: status(tag + s),
+                                      lambda f: progress((g + f) / len(groups)),
+                                      cancel, bits, ydpi)
+            for i, r in zip(idx, out):
+                res[i] = r
+        return res
+
+    def _scan_one_pass(self, regions, dpi, source, status, progress, cancel, bits, ydpi):
+        """Una passata sull'area che contiene tutte le regions, ritagliate al volo."""
         ydpi = ydpi or dpi
         bx0 = max(0, min(r[0] for r in regions))
         by0 = max(0, min(r[1] for r in regions))

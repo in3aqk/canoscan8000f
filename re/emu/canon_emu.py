@@ -5,7 +5,8 @@ USB della libreria (SendCommand/SendRead/SendWrite) sono intercettate e girate a
 "backend": lo scanner vero (pyusb) oppure uno scanner simulato. Ogni trasferimento
 viene registrato, cosi' otteniamo la sequenza esatta di comandi del driver Canon.
 """
-import struct, time, sys, os
+import struct
+import time, sys, os
 from unicorn import Uc, UcError, UC_ARCH_PPC, UC_MODE_PPC32, UC_MODE_BIG_ENDIAN, UC_HOOK_CODE, \
     UC_HOOK_MEM_INVALID
 from unicorn import ppc_const as P
@@ -278,7 +279,14 @@ class CanonEmu:
     def l_CloseUSBScannerDriver(self, *a):
         self.log('CloseUSBScannerDriver'); return 0
 
+    # chiamata a ogni richiesta USB della libreria: puo' sollevare un'eccezione per interrompere
+    # una chiamata che altrimenti interrogherebbe lo scanner all'infinito (annullo, scanner fermo)
+    abort_check = None
+    last_bulk = 0.0
+
     def l_SendCommand(self, ctx, blk, *a):
+        if self.abort_check:
+            self.abort_check()
         rt, rq = bytes(self.uc.mem_read(blk, 2))
         wv, wi, wl = struct.unpack('>HHH', self.uc.mem_read(blk + 2, 6))
         pdata = self.r32(blk + 8)
@@ -295,6 +303,7 @@ class CanonEmu:
     def l_SendRead(self, ctx, buf, plen, *a):
         n = self.r32(plen)
         data = self.backend.bulk_in(n)
+        self.last_bulk = time.time()
         self.uc.mem_write(buf, bytes(data))
         if self.record_usb: self.usb_log.append(('BULK_IN', n))
         if self.trace_regs: self.log('  bulk IN  %d byte' % n)
