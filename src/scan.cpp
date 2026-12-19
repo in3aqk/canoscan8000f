@@ -348,7 +348,7 @@ void Scanner::readLine(std::vector<uint16_t> (&out)[3]) {
     }
 }
 
-// Canon API 13: image bytes, colour pixels as R G B, 16-bit samples little-endian
+// Canon API 13: image bytes, colour pixels as R G B, 16-bit samples big-endian
 size_t Scanner::read(uint8_t* dst, size_t n) {
     size_t done = 0;
     while (done < n) {

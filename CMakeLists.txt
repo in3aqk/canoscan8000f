@@ -8,6 +8,11 @@ pkg_check_modules(LIBUSB REQUIRED IMPORTED_TARGET libusb-1.0)
 add_library(cs8000f STATIC src/gl640.cpp src/canon_data.cpp src/asic.cpp src/scanner.cpp src/lamp.cpp src/motor.cpp src/shading.cpp src/scan.cpp)
 target_include_directories(cs8000f PUBLIC src)
 target_link_libraries(cs8000f PUBLIC PkgConfig::LIBUSB)
+set_target_properties(cs8000f PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# C interface used by the Python app (ctypes)
+add_library(cs8000f_c SHARED src/capi.cpp)
+target_link_libraries(cs8000f_c PRIVATE cs8000f)
 
 add_executable(probe tools/probe.cpp)
 target_link_libraries(probe PkgConfig::LIBUSB)

@@ -3,16 +3,24 @@
 A native macOS driver and app for the **Canon CanoScan 8000F** film/flatbed scanner
 (USB `04a9:220f`), which has no driver on modern macOS and is not supported by SANE or VueScan.
 
-Status: **working** – film/slide and flatbed scanning up to 2400 dpi optical, 48-bit (16 bit per
-channel) neutral TIFF output, through a tkinter app. The scan engine currently runs Canon's
-original PowerPC driver library in an emulator; a native C++ driver is in progress.
+Status: **working** – film/slide scanning up to 2400 dpi optical, 48-bit (16 bit per channel)
+neutral TIFF output, through a tkinter app, on a **native C++ driver** (libusb, no kernel
+extension). The native driver re-implements Canon's driver step by step and is verified against
+it: replaying sessions recorded from Canon's driver, every USB transfer, clock reading, pause and
+image byte is identical. Flatbed scanning still uses Canon's original PowerPC library in an
+emulator (`CS8000F_DRIVER=emu`).
 
 ## App
 
 ```sh
-brew install libusb
+brew install libusb cmake
 ./run_app.sh
 ```
+
+The native driver reads a few constant tables (motor ramps, register defaults) from Canon's
+driver library at run time, so the original CanoScan 8000F software is needed once (see
+[Canon files](#canon-files-not-included)); it looks for it in `vendor/`, in
+`~/Library/Application Support/CanoScan8000F/` or at `$CS8000F_CANON_LIBRARY`.
 
 1. Choose *Film / slides* or *Flatbed* and press **Preview**.
 2. Pick a format (35 mm slide/strip, half frame, 6×4.5, 6×6, 6×7, 6×9, Minox, or free area) and
@@ -42,6 +50,11 @@ Mac OS X driver (ScanGear CS 8.1.2, PowerPC) – see [re/PROTOCOL.md](re/PROTOCO
 |---|---|
 | `app/` | tkinter app (`main.py`) and scan backend (`backend.py`) |
 | `src/gl640.*` | C++ USB transport (libusb): vendor requests, register read/write, bulk transfers |
+| `src/asic.*` | scanner chip registers (shadowed, named fields) and RAM transfers |
+| `src/scanner.*`, `lamp.cpp`, `shading.cpp`, `motor.cpp`, `scan.cpp` | native driver: initialisation, lamp warm-up, AFE/shading calibration, motor tables, scan start and read-out |
+| `src/canon_data.*` | reads Canon's constant tables from the user's own copy of the Canon library |
+| `src/cs8000f.h`, `capi.cpp` | C interface (`libcs8000f_c.dylib`) used by the app through ctypes |
+| `tests/replay_test.cpp` | runs the native driver against a session recorded from Canon's driver (`re/emu/capture.py`) and checks it is identical |
 | `tools/probe.cpp` | lists Canon USB devices and descriptors |
 | `tools/status.cpp` | read-only status: carriage, lamps, film adapter, lock |
 | `re/emu/` | Unicorn-based PowerPC emulator that runs Canon's original driver library against a simulated (or real) scanner and logs every USB command |
@@ -58,8 +71,9 @@ cmake -S . -B build && cmake --build build
 
 ## Canon files (not included)
 
-Canon's driver is copyrighted and is **not** part of this repository. To reproduce the analysis
-or run the emulator you need the original CanoScan 8000F Mac software (`CanoScan_8000F.sit`,
+Canon's driver is copyrighted and is **not** part of this repository, and neither are its
+constant tables: the native driver reads them from your copy at run time. To run the driver,
+reproduce the analysis or run the emulator you need the original CanoScan 8000F Mac software (`CanoScan_8000F.sit`,
 SHA1 `4faafd9fdc94e3eefe40885092ffa84f99d8c672`), extracted with `unar` into `vendor/`, and the
 library image exported with Ghidra (`re/ghidra_scripts/ExportImage.java`) into `re/image/`.
 
@@ -74,7 +88,7 @@ keep their own licences:
 | Dependency | Licence | Notes |
 |---|---|---|
 | [libusb](https://libusb.info) | LGPL-2.1-or-later | linked dynamically (Homebrew) |
-| [Unicorn](https://www.unicorn-engine.org) | engine GPL-2.0, Python binding BSD | runs Canon's driver code; a bundled app shipping Unicorn must follow GPL-2.0 for that bundle |
+| [Unicorn](https://www.unicorn-engine.org) | engine GPL-2.0, Python binding BSD | optional: only the emulator (flatbed, analysis); a bundled app shipping Unicorn must follow GPL-2.0 for that bundle |
 | [PyUSB](https://github.com/pyusb/pyusb) | BSD-3-Clause | |
 | [NumPy](https://numpy.org) | BSD-3-Clause | |
 | [Pillow](https://python-pillow.org) | MIT-CMU | |
@@ -82,4 +96,4 @@ keep their own licences:
 | Python / Tkinter | PSF / Tcl-Tk licence | |
 
 Canon's driver files are not included and are not covered by this licence: get them from
-Canon (see above). The planned native C++ driver will remove the Unicorn dependency.
+Canon (see above). Film scanning with the native driver does not use Unicorn.

@@ -51,7 +51,7 @@ public:
     };
     void setParameters(const ScanParams& p);       // Canon API 9
     void startScan();                              // Canon API 12
-    size_t read(uint8_t* dst, size_t n);           // Canon API 13: RGB, 16-bit little-endian
+    size_t read(uint8_t* dst, size_t n);           // Canon API 13: RGB, 16-bit big-endian
     void endScan(bool finished);
     unsigned scanPixels() const { return setup_.pixels; }
     unsigned scanLines() const { return setup_.lines; }

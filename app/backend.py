@@ -1,28 +1,27 @@
 """Backend di scansione per il CanoScan 8000F.
 
-Per ora usa il driver Canon originale eseguito nell'emulatore PowerPC (re/emu/canon_emu.py);
-la stessa interfaccia verra' poi implementata dal driver nativo C++.
+Usa il driver nativo C++ (build/libcs8000f_c.dylib, interfaccia src/cs8000f.h). Con
+CS8000F_DRIVER=emu usa invece il driver Canon originale nell'emulatore PowerPC
+(re/emu/canon_emu.py), utile per confronto.
 
 Unita': le coordinate sul piano sono in 1/2400 di pollice, come nel driver Canon.
 """
+import ctypes
 import os
+import shutil
 import struct
 import sys
 import threading
 import time
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 're', 'emu'))
-from canon_emu import CanonEmu, RealScanner, TOC  # noqa: E402
+ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 
 UNITS = 2400                    # unita' per pollice
 BED_W, BED_H = 0x4fc0, 0x6da0   # area massima: 8.5" x 11.7"
 ERR_WARMING = 0xa4
+CS_CANCELLED = 0x1000
 # finestrella di calibrazione nel coperchio (lampada a vista), parte centrale: x, y, w, h
 LAMP_REF_AREA = (8000, 2600, 4000, 300)
-
-API_OPEN, API_CLOSE, API_INIT = 0, 2, 3
-API_LAMP, API_SETPARAM, API_SHADING, API_START, API_READ, API_END = 7, 9, 11, 12, 13, 14
-API_SET_GAIN, API_GET_GAIN = 20, 21
 
 ERRORS = {
     0x6b: "film adapter not found",
@@ -31,6 +30,7 @@ ERRORS = {
     0x98: "out of memory",
     0x9b: "USB communication error",
     0xb0: "carriage locked or home sensor not reached",
+    0xb2: "lamp does not light up",
     0xfc: "calibration file missing",
 }
 
@@ -47,77 +47,261 @@ class ScanStalled(ScanError):
     pass
 
 
-class Scanner:
-    """Sessione con lo scanner. Tutti i metodi sono bloccanti: chiamarli da un thread di lavoro."""
+def prefs_dir():
+    """Cartella dei dati dello scanner (posizioni di riferimento del carrello)."""
+    d = os.path.expanduser('~/Library/Application Support/CanoScan8000F')
+    os.makedirs(d, exist_ok=True)
+    ref = os.path.join(d, 'CNQ2403w.shd')
+    old = os.path.join(ROOT, 're', 'emu', 'prefs', 'CanoScan 8000F', 'CNQ2403w.shd')
+    if not os.path.exists(ref) and os.path.exists(old):
+        shutil.copyfile(old, ref)   # scritto dal driver Canon nelle sessioni con l'emulatore
+    return d
 
-    def __init__(self, log=None):
-        self._log = log or (lambda s: None)
-        self.emu = None
-        self.source = None      # 'film' | 'flatbed'
-        self.gain_patch = {}   # indice -> valore nella struttura guadagni (API 20/21)
-        self.film_byte = 4      # byte 8 della struttura lampada: 4 = positivo, 1 = negativo (da verificare)
-        self.lock = threading.Lock()
 
-    # ------------------------------------------------------------ base
+class NativeDriver:
+    """Driver nativo C++ via ctypes. Ogni chiamata blocca; cancel() la interrompe."""
+
+    def __init__(self, log):
+        lib = ctypes.CDLL(os.environ.get('CS8000F_LIB') or
+                          os.path.join(ROOT, 'build', 'libcs8000f_c.dylib'))
+        P, U, I, S = ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_size_t
+        lib.cs_open.restype = P
+        lib.cs_open.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, S]
+        lib.cs_close.argtypes = [P]
+        lib.cs_error.restype = ctypes.c_char_p
+        lib.cs_error.argtypes = [P]
+        lib.cs_error_code.argtypes = [P]
+        lib.cs_cancel.argtypes = [P]
+        lib.cs_lamp.argtypes = [P, I]
+        lib.cs_set_scan.argtypes = [P, U, U, U, U, U, U, U, I, U, U, U, U]
+        for f in ('cs_calibrate', 'cs_start', 'cs_end'):
+            getattr(lib, f).argtypes = [P]
+        lib.cs_read.restype = ctypes.c_long
+        lib.cs_read.argtypes = [P, ctypes.c_char_p, S]
+        self.lib, self.h = lib, None
+        self.cancel_check = None
+        err = ctypes.create_string_buffer(512)
+        self.h = self._blocking(lambda: lib.cs_open(None, prefs_dir().encode(), err, 512))
+        if not self.h:
+            raise ScanError('open: %s' % err.value.decode(errors='replace'))
+
+    def _blocking(self, call):
+        """Esegue call; intanto un thread controlla cancel_check e interrompe il driver."""
+        done = threading.Event()
+        flag = {'cancelled': False}
+
+        def watch():
+            while not done.wait(0.2):
+                if self.cancel_check and self.cancel_check():
+                    flag['cancelled'] = True
+                    if self.h:
+                        self.lib.cs_cancel(self.h)
+                    return
+        t = threading.Thread(target=watch, daemon=True)
+        t.start()
+        try:
+            return call()
+        finally:
+            done.set()
+            t.join()
+
+    def _check(self, what, r):
+        if r < 0:
+            code = self.lib.cs_error_code(self.h)
+            if code == CS_CANCELLED:
+                raise Cancelled()
+            msg = self.lib.cs_error(self.h).decode(errors='replace')
+            raise ScanError('%s: %s (0x%x)' % (what, msg, code))
+        return r
+
+    def lamp(self, source, film_byte):
+        if source != 'film':
+            raise ScanError('the native driver supports the film adapter only')
+        return self._check('lamp', self._blocking(lambda: self.lib.cs_lamp(self.h, film_byte))) == 1
+
+    def set_scan(self, dpi, ydpi, x, y, w, h, bits, gains):
+        e = 1 if gains else 0
+        g = gains or {}
+        self._check('parameters', self.lib.cs_set_scan(self.h, dpi, ydpi, x, y, w, h, bits, e,
+                                                       g.get(2, 4096), g.get(18, 4096),
+                                                       g.get(19, 4096), g.get(20, 4096)))
+
+    def calibrate(self, source):
+        self._check('calibration', self._blocking(lambda: self.lib.cs_calibrate(self.h)))
+
+    def start(self):
+        self._check('start', self._blocking(lambda: self.lib.cs_start(self.h)))
+
+    def read(self, n):
+        buf = ctypes.create_string_buffer(n)
+        got = self._check('reading', self._blocking(lambda: self.lib.cs_read(self.h, buf, n)))
+        return buf.raw[:got]
+
+    def end(self):
+        self._check('end', self.lib.cs_end(self.h))
+
+    def abandon(self):
+        """Dopo un errore o un annullamento: ferma la scansione (carrello a casa) e chiude."""
+        if self.h:
+            try:
+                self.lib.cs_end(self.h)
+            except Exception:
+                pass
+            self.close()
+
+    def close(self):
+        if self.h:
+            self.lib.cs_close(self.h)
+            self.h = None
+
+
+class EmuDriver:
+    """Driver Canon originale nell'emulatore PowerPC (riserva, per confronto)."""
+    API_OPEN, API_CLOSE, API_INIT = 0, 2, 3
+    API_LAMP, API_SETPARAM, API_SHADING, API_START, API_READ, API_END = 7, 9, 11, 12, 13, 14
+    API_SET_GAIN, API_GET_GAIN = 20, 21
+    STALL_S = 60
+
+    def __init__(self, log):
+        sys.path.insert(0, os.path.join(ROOT, 're', 'emu'))
+        from canon_emu import CanonEmu, RealScanner, TOC
+        self.TOC = TOC
+        emu = CanonEmu(RealScanner(), log=log, trace_regs=False)
+        emu.record_usb = False
+        self.emu = emu
+        self.cancel_check = None
+        self.reading = False
+        emu.initialize()
+        self._check('open', emu.api(self.API_OPEN, 0x10000000))
+        self._check('initialize', emu.api(self.API_INIT, timeout_s=300))
+        self._param = emu.alloc(0x40)
+        self._lamp = emu.alloc(16)
+        self._buf, self._bufn = None, 0
+
+        def abort_check():
+            if self.cancel_check and self.cancel_check():
+                raise Cancelled()
+            if self.reading and time.time() - emu.last_bulk > self.STALL_S:
+                raise ScanStalled('the scanner stopped sending data (no data for %d s): '
+                                  'the scan was aborted by the scanner' % self.STALL_S)
+        emu.abort_check = abort_check
+
     def _err(self):
-        return self.emu.r32(self.emu.r32(TOC - 0x7f6c))
+        return self.emu.r32(self.emu.r32(self.TOC - 0x7f6c))
 
     def _check(self, what, r):
         if not r:
             code = self._err()
             raise ScanError('%s: %s (0x%x)' % (what, ERRORS.get(code, 'error'), code))
 
+    def lamp(self, source, film_byte):
+        emu = self.emu
+        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 0, 0, 0,
+                                            film_byte, 0, 0, 0, 0]))
+        if emu.api(self.API_LAMP, self._lamp, timeout_s=120):
+            return True
+        code = self._err()
+        if code != ERR_WARMING:
+            raise ScanError('lamp: %s (0x%x)' % (ERRORS.get(code, 'error'), code))
+        return False
+
+    def set_scan(self, dpi, ydpi, x, y, w, h, bits, gains):
+        emu = self.emu
+        emu.uc.mem_write(self._param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) +
+                         bytes([4, 0, bits]) + bytes(0x20 - 19) +
+                         bytes([1 if gains else 0]) + bytes(3))
+        if gains:
+            g = emu.alloc(0x40)
+            emu.api(self.API_GET_GAIN, g)
+            vals = list(struct.unpack('>22H', emu.uc.mem_read(g, 0x2c)))
+            for i, v in gains.items():
+                vals[i] = v
+            emu.uc.mem_write(g, struct.pack('>22H', *vals))
+            self._check('gain', emu.api(self.API_SET_GAIN, g))
+            emu.free(g)
+        self._check('parameters', emu.api(self.API_SETPARAM, self._param))
+
+    def calibrate(self, source):
+        self._check('calibration', self.emu.api(self.API_SHADING, 1 if source == 'film' else 0,
+                                                timeout_s=600))
+
+    def start(self):
+        self._check('start', self.emu.api(self.API_START, timeout_s=600))
+        self.emu.last_bulk = time.time()
+        self.reading = True
+
+    def read(self, n):
+        emu = self.emu
+        if self._bufn < n:
+            if self._buf:
+                emu.free(self._buf)
+            self._buf, self._bufn = emu.alloc(n), n
+        if not emu.api(self.API_READ, 0, self._buf, n, timeout_s=300):
+            raise ScanError('reading: 0x%x' % self._err())
+        return bytes(emu.uc.mem_read(self._buf, n))
+
+    def end(self):
+        self.reading = False
+        self.emu.api(self.API_END, timeout_s=120)
+
+    def abandon(self):
+        # la libreria e' rimasta a meta' di una chiamata: si butta l'emulatore
+        self.reading = False
+        try:
+            self.emu.backend.close()
+        except Exception:
+            pass
+
+    def close(self):
+        try:
+            self.emu.api(self.API_CLOSE, timeout_s=60)
+        except Exception:
+            pass
+        try:
+            self.emu.backend.close()
+        except Exception:
+            pass
+
+
+class Scanner:
+    """Sessione con lo scanner. Tutti i metodi sono bloccanti: chiamarli da un thread di lavoro."""
+
+    def __init__(self, log=None):
+        self._log = log or (lambda s: None)
+        self.drv = None
+        self.source = None      # 'film' | 'flatbed'
+        self.gain_patch = {}   # indice -> valore nella struttura guadagni (API 20/21)
+        self.film_byte = 4      # byte 8 della struttura lampada: 4 = positivo
+        self.lock = threading.Lock()
+
+    # ------------------------------------------------------------ base
     def connect(self, status=lambda s: None):
-        status('Opening scanner…')
-        emu = CanonEmu(RealScanner(), log=self._log, trace_regs=False)
-        emu.record_usb = False
-        self.emu = emu
-        emu.initialize()
-        self._check('open', emu.api(API_OPEN, 0x10000000))
-        status('Initializing (carriage and lamp)…')
-        self._check('initialize', emu.api(API_INIT, timeout_s=300))
-        self._param = emu.alloc(0x40)
-        self._lamp = emu.alloc(16)
+        status('Opening and initializing scanner…')
+        kind = os.environ.get('CS8000F_DRIVER', 'native')
+        self.drv = (EmuDriver if kind == 'emu' else NativeDriver)(self._log)
 
     def _drop(self):
-        """Abbandona l'emulatore senza parlare con la libreria (stato interno non affidabile)."""
-        if self.emu:
-            try:
-                self.emu.backend.close()
-            except Exception:
-                pass
-            self.emu = None
+        """Abbandona la sessione dopo un errore: alla prossima scansione si riapre."""
+        if self.drv:
+            self.drv.abandon()
+            self.drv = None
             self.source = None
 
     @property
     def connected(self):
-        return self.emu is not None
+        return self.drv is not None
 
     def close(self):
-        if self.emu:
-            try:
-                self.emu.api(API_CLOSE, timeout_s=60)
-            except Exception:
-                pass
-            try:
-                self.emu.backend.close()
-            except Exception:
-                pass
-            self.emu = None
+        if self.drv:
+            self.drv.close()
+            self.drv = None
 
     # ------------------------------------------------------------ lampada
     def prepare_lamp(self, source, status=lambda s: None, cancel=lambda: False):
         """Seleziona la sorgente e attende che la lampada sia stabile."""
-        emu = self.emu
-        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 0, 0, 0,
-                                            self.film_byte, 0, 0, 0, 0]))
         t0 = time.time()
-        while True:
-            if emu.api(API_LAMP, self._lamp, timeout_s=120):
-                break
-            code = self._err()
-            if code != ERR_WARMING:
-                raise ScanError('lamp: %s (0x%x)' % (ERRORS.get(code, 'error'), code))
+        self.drv.cancel_check = cancel
+        while not self.drv.lamp(source, self.film_byte):
             if time.time() - t0 > 300:
                 raise ScanError('lamp: warm-up took too long')
             status('Warming up %s lamp… %d s' % ('film' if source == 'film' else 'flatbed',
@@ -128,8 +312,7 @@ class Scanner:
         self.source = source
 
     # ------------------------------------------------------------ scansione
-    CHUNK_LINES = 32  # righe lette per chiamata al driver (meno chiamate all'emulatore)
-    STALL_S = 60      # senza dati per tanto durante la lettura: lo scanner ha interrotto
+    CHUNK_LINES = 32  # righe lette per chiamata al driver
     GROUP_GAP = 15 * UNITS / 25.4   # colonne di fotogrammi piu' distanti: passate separate
 
     def _scan_stream(self, area, dpi, ydpi, bits, source, on_rows, status, progress, cancel):
@@ -138,80 +321,44 @@ class Scanner:
         with self.lock:
             if not self.connected:
                 self.connect(status)
-            self.prepare_lamp(source, status, cancel)
-            emu = self.emu
-            x, y, w, h = (int(round(v)) for v in area)
-            x, y = max(0, x), max(0, y)
-            w, h = min(w, BED_W - x), min(h, BED_H - y)
-            px, lines = w * dpi // UNITS, h * ydpi // UNITS
-            if px < 8 or lines < 1:
-                raise ScanError('area too small')
-            emu.uc.mem_write(self._param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) +
-                             bytes([4, 0, bits]) + bytes(0x20 - 19) +
-                             bytes([1 if self.gain_patch else 0]) + bytes(3))
-            if self.gain_patch:
-                g = emu.alloc(0x40)
-                emu.api(API_GET_GAIN, g)
-                vals = list(struct.unpack('>22H', emu.uc.mem_read(g, 0x2c)))
-                for i, v in self.gain_patch.items():
-                    vals[i] = v
-                emu.uc.mem_write(g, struct.pack('>22H', *vals))
-                self._check('gain', emu.api(API_SET_GAIN, g))
-                emu.free(g)
-            self._check('parameters', emu.api(API_SETPARAM, self._param))
-            # da qui ogni attesa nella libreria e' interrompibile
-            reading = [False]
-
-            def abort_check():
-                if cancel():
-                    raise Cancelled()
-                if reading[0] and time.time() - emu.last_bulk > self.STALL_S:
-                    raise ScanStalled('the scanner stopped sending data (no data for %d s): '
-                                      'the scan was aborted by the scanner' % self.STALL_S)
-            emu.abort_check = abort_check
-            aborted = True
+            drv = self.drv
+            drv.cancel_check = cancel
             try:
+                self.prepare_lamp(source, status, cancel)
+                x, y, w, h = (int(round(v)) for v in area)
+                x, y = max(0, x), max(0, y)
+                w, h = min(w, BED_W - x), min(h, BED_H - y)
+                px, lines = w * dpi // UNITS, h * ydpi // UNITS
+                if px < 8 or lines < 1:
+                    raise ScanError('area too small')
+                drv.set_scan(dpi, ydpi, x, y, w, h, bits, self.gain_patch)
                 status('Calibrating…')
-                self._check('calibration', emu.api(API_SHADING, 1 if source == 'film' else 0,
-                                                    timeout_s=600))
+                drv.calibrate(source)
                 status('Starting scan…')
-                self._check('start', emu.api(API_START, timeout_s=600))
-            except (Cancelled, ScanStalled):
-                emu.abort_check = None
-                self._drop()
-                raise
-            bpl = px * (6 if bits == 48 else 3)
-            buf = emu.alloc(bpl * self.CHUNK_LINES)
-            try:
-                emu.last_bulk = time.time()
-                reading[0] = True
+                drv.start()
+                bpl = px * (6 if bits == 48 else 3)
                 i = 0
                 while i < lines:
                     if cancel():
                         raise Cancelled()
                     n = min(self.CHUNK_LINES, lines - i)
-                    if not emu.api(API_READ, 0, buf, bpl * n, timeout_s=300):
-                        raise ScanError('reading line %d: 0x%x' % (i, self._err()))
-                    on_rows(i, bytes(emu.uc.mem_read(buf, bpl * n)), n, bpl)
+                    on_rows(i, drv.read(bpl * n), n, bpl)
                     i += n
                     progress(i / lines)
                     status('Scanning %d×%d dpi: line %d of %d' % (dpi, ydpi, i, lines))
-                aborted = False
+                drv.end()
+            except BaseException:
+                # stato del driver non affidabile: carrello a casa, si riapre alla prossima
+                self._drop()
+                raise
             finally:
-                emu.abort_check = None
-                if aborted:
-                    # la libreria e' rimasta a meta' di una chiamata: si butta l'emulatore e alla
-                    # prossima scansione si riapre lo scanner (InitializeScanner riporta a casa)
-                    self._drop()
-                else:
-                    emu.api(API_END, timeout_s=120)
-                    emu.free(buf)
+                drv.cancel_check = None
             return x, y, px, lines
 
     def scan(self, area, dpi, source='film', status=lambda s: None, progress=lambda f: None,
              cancel=lambda: False, bits=24, ydpi=None):
         """Scansiona area=(x, y, w, h) in 1/2400" a dpi, bits 24 o 48.
-        Ritorna (larghezza, altezza, bytes RGB: 8 bit per canale, o 16 bit big-endian)."""
+        Ritorna (larghezza, altezza, bytes RGB: 8 o 16 bit per canale, come il driver Canon)."""
         out = bytearray()
         _, _, px, lines = self._scan_stream(area, dpi, ydpi or dpi, bits, source,
                                             lambda i, d, n, bpl: out.extend(d),
