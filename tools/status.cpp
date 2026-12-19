@@ -9,7 +9,8 @@ static bool bit(uint8_t v, int n) { return (v >> n) & 1; }
 
 int main() {
     try {
-        Gl640 s;
+        UsbTransport usb;
+        Gl640 s(usb);
         uint8_t conn = s.controlRead(0x8e);
         uint8_t gpio = s.controlRead(0x8a);
         std::printf("GL640  connessione 0x%02x (%s)  GPIO 0x%02x\n", conn,
