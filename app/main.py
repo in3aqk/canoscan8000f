@@ -203,6 +203,8 @@ class App:
         threading.Thread(target=self._worker, daemon=True).start()
         root.after(100, self._poll)
         root.protocol('WM_DELETE_WINDOW', self._quit)
+        if root.tk.call('tk', 'windowingsystem') == 'aqua':
+            root.createcommand('::tk::mac::Quit', self._quit)  # Cmd-Q, Dock: park the carriage too
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self):

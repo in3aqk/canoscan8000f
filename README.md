@@ -20,6 +20,10 @@ brew install libusb cmake
 ./run_app.sh
 ```
 
+`./install_app.sh` installs it as **CanoScan 8000F.app** in `/Applications`, with its own copy of
+the program, the Python packages and the driver in `~/Library/Application Support/CanoScan8000F/`
+(it needs a Python 3 with tkinter, such as the python.org one). Run it again to update the app.
+
 The native driver reads a few constant tables (motor ramps, register defaults) from Canon's
 driver library at run time, so the original CanoScan 8000F software is needed once (see
 [Canon files](#canon-files-not-included)); it looks for it in `vendor/`, in
