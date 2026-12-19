@@ -45,8 +45,9 @@ log-encoded positive without the orange mask, meant for post-processing. *Colour
 the usual touches. *Colour negative (raw)* saves the exposed negative without inversion, for your
 own conversion tools.
 
-**Black-and-white negatives** (Film: *B&W negative*): inverted like colour negatives, then
-saved as a ready-to-use 16-bit greyscale positive. Frame detection also finds dense negatives
+**Black-and-white negatives**, saved as 16-bit greyscale, with the same three choices:
+*B&W negative (finished)* gives a ready-to-use positive, *B&W negative* a flat log-encoded
+positive for your own curves, *B&W negative (raw)* the uninverted negative. Frame detection also finds dense negatives
 and ignores the glow of empty mask windows; frames can always be placed by hand (*Free area* or a
 fixed format, click to add, drag to move).
 

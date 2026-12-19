@@ -51,8 +51,12 @@ ROTATIONS = {'None': 0, '90° clockwise': -1, '180°': 2, '90° counter-clockwis
 FILE_TYPES = {'TIFF 16 bit': '.tif', 'TIFF 8 bit': '.tif', 'JPEG 8 bit': '.jpg'}
 FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW = 'Positive (slides)', 'Colour negative', 'Colour negative (raw)'
 FILM_NEGATIVE_FINISHED = 'Colour negative (finished)'
-FILM_BW_NEGATIVE = 'B&W negative'
-FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE_FINISHED, FILM_NEGATIVE, FILM_NEGATIVE_RAW, FILM_BW_NEGATIVE]
+FILM_BW_FINISHED, FILM_BW_NEGATIVE, FILM_BW_RAW = ('B&W negative (finished)', 'B&W negative',
+                                                  'B&W negative (raw)')
+FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE_FINISHED, FILM_NEGATIVE, FILM_NEGATIVE_RAW,
+              FILM_BW_FINISHED, FILM_BW_NEGATIVE, FILM_BW_RAW]
+FILM_BW = (FILM_BW_FINISHED, FILM_BW_NEGATIVE, FILM_BW_RAW)
+FILM_FINISHED = (FILM_NEGATIVE_FINISHED, FILM_BW_FINISHED)
 FINISH_CONTRAST = 1.3   # densita' -> luce: 10^(1.3 x) (circa 4 stop di gamma dinamica)
 NEG_TARGET = 0.6       # film base at ~60% of full scale: headroom for the unstable red channel
 NEG_MAX_GAIN = 14.5    # exposure struct limit is 0xee48 (x14.9)
@@ -656,8 +660,8 @@ class App:
         stamp = time.strftime('%Y%m%d_%H%M%S')  # one date_time for the whole batch
         os.makedirs(o['outdir'], exist_ok=True)
         xdpi, ydpi, fdpi = o['res']
-        negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW, FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE)
-        grey = o['film'] == FILM_BW_NEGATIVE
+        negative = o['film'] != FILM_POSITIVE
+        grey = o['film'] in FILM_BW
         if grey and o['dust']:
             o['dust'] = False
             self.events.put(('warn', 'Dust removal is off: black-and-white silver film blocks '
@@ -685,7 +689,7 @@ class App:
                                      'but Film is set to "Positive (slides)": they are saved '
                                      'uninverted. Choose "Colour negative" and scan again.'))
         neg_levels = None
-        if o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE):
+        if o['film'] not in (FILM_POSITIVE, FILM_NEGATIVE_RAW, FILM_BW_RAW):
             status('Measuring film base…')
             neg_levels = self._negative_levels(results, frames, o['margin'], xdpi, ydpi)
             self.events.put(('status', 'Film base %s, densest %s' % (
@@ -714,10 +718,12 @@ class App:
                 a = np.clip(a, 0, 1)
                 if grey:  # B&W: the three channels see the same silver image
                     a = a.mean(axis=-1, keepdims=True)
-                if o['film'] in (FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE):
+                if o['film'] in FILM_FINISHED:
                     a = self._finish_negative(a)
                 a *= 65535.0
-            if o['levels'] and o['film'] not in (FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE):
+            elif grey:  # B&W raw: uninverted, one grey channel
+                a = a.mean(axis=-1, keepdims=True)
+            if o['levels'] and o['film'] not in FILM_FINISHED:
                 lo = np.percentile(a, 0.1, axis=(0, 1))
                 hi = np.percentile(a, 99.9, axis=(0, 1))
                 a = (a - lo) * (65535.0 / np.maximum(hi - lo, 1))
