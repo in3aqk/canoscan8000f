@@ -393,3 +393,9 @@ class RealScanner:
         return bytes(out)
     def bulk_out(self, data):
         self.dev.write(0x02, data, 20000)
+    def close(self):
+        import usb.util
+        try:
+            usb.util.release_interface(self.dev, 0)
+        finally:
+            usb.util.dispose_resources(self.dev)

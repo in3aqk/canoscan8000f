@@ -6,6 +6,8 @@ picture, label connected regions and keep the ones that look like pictures.
 """
 from collections import deque
 
+from numpy.lib.stride_tricks import sliding_window_view
+
 import numpy as np
 from PIL import Image, ImageFilter
 
@@ -42,15 +44,67 @@ def _label(mask):
     return out
 
 
-def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0):
-    """preview: raw (non-levelled) RGB PIL image at `dpi`. Returns [(x, y, w, h)] in scanner units,
-    sorted top-to-bottom then left-to-right."""
+def _gap_signal(strip):
+    """strip: (length, width, 3) float with the film running along axis 0. Higher = more like
+    the gap between two frames: a row that is bright (film base), uniform across the strip and
+    on a sharp step."""
+    lum = strip.max(axis=2)
+    rows = strip.mean(axis=1)
+    step = np.zeros(len(rows))
+    step[1:-1] = np.abs(rows[2:] - rows[:-2]).sum(axis=1)
+
+    def z(v):
+        return (v - np.median(v)) / (np.std(v) + 1e-6)
+    return z(lum.mean(axis=1)) - z(lum.std(axis=1)) + z(step)
+
+
+def _split_strip(strip, px_per_mm, frame_mm):
+    """Fit a regular comb of gaps (pitch, offset) to a strip and return frame spans
+    [(start, end)] in pixels along it."""
+    n = len(strip)
+    sig = _gap_signal(strip)
+    hw = max(1, int(0.6 * px_per_mm))
+    sm = sliding_window_view(np.pad(sig, hw, mode='edge'), 2 * hw + 1).max(axis=1)
+    best = None
+    max_gap = max(4.0, 0.15 * frame_mm)
+    for pitch_mm in np.arange(frame_mm + 0.5, frame_mm + max_gap, 0.1):
+        p = pitch_mm * px_per_mm
+        for off in np.arange(0, p, 0.5):
+            pos = np.arange(off, n, p).astype(int)
+            if len(pos) < 2:
+                continue
+            score = sm[pos].mean()
+            if best is None or score > best[0]:
+                best = (score, p, off)
+    flen = frame_mm * px_per_mm
+    if best is None:  # too short for two gaps: one frame in the middle
+        c = n / 2
+        return [(max(0, c - flen / 2), min(n, c + flen / 2))]
+    _, p, off = best
+    spans = []
+    for k in range(-1, int(n / p) + 2):
+        c = off + (k + 0.5) * p  # frame centre lies half a pitch after a gap
+        a, b = c - flen / 2, c + flen / 2
+        a2, b2 = max(0.0, a), min(float(n), b)
+        if b2 - a2 >= 0.6 * flen:  # keep partial end frames if mostly there
+            spans.append((a2, b2))
+    return spans
+
+
+def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0, frame_mm=None):
+    """preview: raw (non-levelled) RGB PIL image at `dpi`. frame_mm: (along, across) size of one
+    frame on a strip, used to cut long strips into frames (None = 35 mm).
+    Returns [(x, y, w, h)] in scanner units, slides top-to-bottom then left-to-right,
+    then strip frames strip by strip in film order."""
     px_per_mm = dpi / 25.4
-    lum = np.asarray(preview.convert('RGB')).max(axis=2)
-    lit = lum > THRESHOLD
+    along_mm, across_mm = frame_mm or (36.0, 24.0)
+    rgb = np.asarray(preview.convert('RGB'))
+    lum = rgb.max(axis=2)
+    # the holder is most of the bed: its level (noise, exposure) sets the threshold
+    lit = lum > max(THRESHOLD, 2.5 * float(np.median(lum)) + 2)
     k = max(3, int(DILATE_MM * px_per_mm) * 2 + 1)
     grown = np.asarray(Image.fromarray((lit * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(k))) > 0
-    frames, mounts = [], []
+    frames, mounts, strips = [], [], []
     for y0, x0, y1, x1, _ in _label(grown):
         w_mm, h_mm = (x1 - x0) / px_per_mm, (y1 - y0) / px_per_mm
         if min(w_mm, h_mm) < MIN_SIDE_MM:
@@ -67,6 +121,23 @@ def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0):
         rows, cols = np.nonzero(box.any(axis=1))[0], np.nonzero(box.any(axis=0))[0]
         y0, y1 = y0 + rows[0], y0 + rows[-1] + 1
         x0, x1 = x0 + cols[0], x0 + cols[-1] + 1
+        long_mm = max(x1 - x0, y1 - y0) / px_per_mm
+        short_mm = min(x1 - x0, y1 - y0) / px_per_mm
+        if long_mm > 1.5 * along_mm and long_mm > 1.5 * short_mm:
+            # a strip: cut it into frames along its length
+            vertical = (y1 - y0) >= (x1 - x0)
+            sub = rgb[y0:y1, x0:x1].astype(np.float32)
+            if not vertical:
+                sub = sub.transpose(1, 0, 2)
+            spans = _split_strip(sub, px_per_mm, along_mm)
+            group = []
+            for a, b in spans:
+                if vertical:
+                    group.append((x0, y0 + a, x1, y0 + b))
+                else:
+                    group.append((x0 + a, y0, x0 + b, y1))
+            strips.append((vertical, x0, y0, group))
+            continue
         frames.append((x0, y0, x1, y1))
     # mounts with no visible picture (very dark slide): put a frame of the usual size in the middle
     if frames:
@@ -81,6 +152,13 @@ def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0):
         frames.append((cx - fw / 2, cy - fh / 2, cx + fw / 2, cy + fh / 2))
     u = units_per_inch / dpi
     m = margin_mm * units_per_inch / 25.4
-    res = [(x0 * u - m, y0 * u - m, (x1 - x0) * u + 2 * m, (y1 - y0) * u + 2 * m) for x0, y0, x1, y1 in frames]
+
+    def conv(f):
+        x0, y0, x1, y1 = f
+        return (x0 * u - m, y0 * u - m, (x1 - x0) * u + 2 * m, (y1 - y0) * u + 2 * m)
     row_h = 10 * units_per_inch / 25.4  # frames within 10 mm vertically are on the same row
-    return sorted(res, key=lambda f: (round(f[1] / row_h), f[0]))
+    res = sorted((conv(f) for f in frames), key=lambda f: (round(f[1] / row_h), f[0]))
+    # strips: vertical ones left to right, horizontal ones top to bottom
+    for _, _, _, group in sorted(strips, key=lambda s: (not s[0], s[1] if s[0] else s[2])):
+        res.extend(conv(f) for f in group)
+    return res

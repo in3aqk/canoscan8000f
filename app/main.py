@@ -13,7 +13,7 @@ from tkinter import filedialog, messagebox, ttk
 
 import numpy as np
 import tifffile
-from PIL import Image, ImageTk
+from PIL import Image, ImageFilter, ImageTk
 
 from backend import BED_H, BED_W, UNITS, Cancelled, Scanner, ScanError
 from detect import detect_frames
@@ -48,6 +48,39 @@ RESOLUTIONS = {
 DEFAULT_RES = '2400 (optical, true maximum)'
 ROTATIONS = {'None': 0, '90° clockwise': -1, '180°': 2, '90° counter-clockwise': 1}  # np.rot90 k
 FILE_TYPES = {'TIFF 16 bit': '.tif', 'TIFF 8 bit': '.tif', 'JPEG 8 bit': '.jpg'}
+FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW = 'Positive (slides)', 'Colour negative', 'Colour negative (raw)'
+FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW]
+NEG_TARGET = 0.6       # film base at ~60% of full scale: headroom for the unstable red channel
+NEG_MAX_GAIN = 14.5    # exposure struct limit is 0xee48 (x14.9)
+NEG_CACHE_S = 15 * 60
+
+
+def strip_frame_mm(size):
+    """(along, across) mm of one frame on a strip: across is the film's image width
+    (24 for 35 mm, 56 for 120, 8 for Minox)."""
+    w, h = size
+    across = 24.0 if 24.0 in size else 56.0 if 56.0 in size else min(size)
+    return (h if w == across else w), across
+
+
+def negative_display(img):
+    """Positive view of a negative preview: per-channel density stretch on the film area only."""
+    a = np.asarray(img, dtype=np.float32) + 1.0
+    lum = a.max(axis=2)
+    # film only: above the holder level, below the bare lamp (calibration window, empty slots)
+    film = (lum > max(6.0, 2.5 * float(np.median(lum)) + 2)) & (lum < 200)
+    # statistics away from the film edges (half holder, half film)
+    core = np.asarray(Image.fromarray(film.astype(np.uint8) * 255).filter(ImageFilter.MinFilter(9))) > 0
+    if core.sum() < 100:
+        return Image.fromarray(255 - np.asarray(img))
+    out = np.zeros_like(a)
+    for c in range(3):
+        v = a[..., c][core]
+        hi, lo = np.percentile(v, 99.5), np.percentile(v, 0.5)
+        out[..., c] = np.log(hi / a[..., c]) / max(np.log(hi / lo), 1e-3)
+    out = np.clip(out, 0, 1) ** (1 / 1.8) * 255
+    out[~film] = 0
+    return Image.fromarray(out.astype(np.uint8), 'RGB')
 
 
 def auto_levels(img, clip=0.001):
@@ -130,6 +163,13 @@ class App:
                         variable=self.source).pack(anchor='w')
         ttk.Radiobutton(box, text='Flatbed (documents, prints)', value='flatbed',
                         variable=self.source).pack(anchor='w')
+        row = ttk.Frame(box)
+        row.pack(fill='x', pady=(4, 0))
+        ttk.Label(row, text='Film').pack(side='left')
+        self.film = tk.StringVar(value=FILM_POSITIVE)
+        ttk.Combobox(row, textvariable=self.film, values=FILM_TYPES, width=20,
+                     state='readonly').pack(side='left', padx=4, fill='x', expand=True)
+        self.film.trace_add('write', lambda *a: self._update_display())
         self.btn_preview = ttk.Button(box, text='Preview', command=self._preview)
         self.btn_preview.pack(fill='x', pady=(6, 0))
         row = ttk.Frame(box)
@@ -362,7 +402,9 @@ class App:
     def _detect(self):
         if self.preview_raw is None or self.busy:
             return
-        found = detect_frames(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get())
+        size = FORMATS[self.fmt.get()] or (36.0, 24.0)
+        found = detect_frames(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get(),
+                              frame_mm=strip_frame_mm(size))
         if not found:
             self.status.config(text='No frames detected: add them by clicking the preview.')
             return
@@ -374,9 +416,20 @@ class App:
         self.status.config(text='%d frame(s) detected. They are remembered for the next scans.'
                                 % len(self.frames))
 
+    def _is_negative(self):
+        return self.source.get() == 'film' and self.film.get() != FILM_POSITIVE
+
+    def _display_image(self, raw):
+        return negative_display(raw) if self._is_negative() else auto_levels(raw)
+
+    def _update_display(self):
+        if self.preview_raw is not None:
+            self.preview_img = self._display_image(self.preview_raw)
+            self._redraw()
+
     # ---------------------------------------------------------- sessione
     _SETTINGS = ('source', 'fmt', 'vertical', 'margin', 'dpi', 'rotation', 'mirror', 'neutral',
-                 'levels', 'outdir', 'basename', 'ftype', 'autodetect')
+                 'levels', 'outdir', 'basename', 'ftype', 'autodetect', 'film')
 
     def _save_session(self):
         try:
@@ -405,7 +458,7 @@ class App:
         if os.path.exists(PREVIEW_FILE):
             try:
                 self.preview_raw = Image.open(PREVIEW_FILE).convert('RGB')
-                self.preview_img = auto_levels(self.preview_raw)
+                self.preview_img = self._display_image(self.preview_raw)
             except OSError:
                 pass
         self._refresh_list()
@@ -435,7 +488,9 @@ class App:
         opts = dict(res=RESOLUTIONS[self.dpi.get()], source=self.source.get(),
                     rotation=self.rotation.get(), mirror=self.mirror.get(), levels=self.levels.get(),
                     neutral=self.neutral.get(), outdir=self.outdir.get(),
-                    base=self.basename.get() or 'scan', ftype=self.ftype.get())
+                    base=self.basename.get() or 'scan', ftype=self.ftype.get(),
+                    film=self.film.get() if self.source.get() == 'film' else FILM_POSITIVE,
+                    margin=self.margin.get())
         frames = [Frame(f.x, f.y, f.w, f.h) for f in self.frames]
         self._set_busy(True)
         self.jobs.put(('scan', frames, opts))
@@ -485,22 +540,103 @@ class App:
             [round(m) for m in med], ['%.3f' % g for g in gains])))
         return gains
 
+    def _measure_frames(self, regions, patch, status, cancel, dpi=75):
+        """Low-res pass over the frames with exposure `patch`: per-channel 99.9 percentile."""
+        self.scanner.gain_patch = patch
+        try:
+            res = self.scanner.scan_regions(regions, dpi, 'film', status=status, cancel=cancel, bits=48)
+        finally:
+            self.scanner.gain_patch = {}
+        px = np.concatenate([np.frombuffer(d, '>u2').reshape(-1, 3) for _, _, d in res])
+        return np.percentile(px, 99.9, axis=0)
+
+    @staticmethod
+    def _exposure_patch(k):
+        v = [int(min(max(x, 1.0), NEG_MAX_GAIN) * 0x1000) for x in k]
+        return {2: max(v), 18: v[0], 19: v[1], 20: v[2]}
+
+    def _negative_exposure(self, regions, status, cancel):
+        """Per-channel exposure putting the film base at NEG_TARGET of full scale. The response
+        drifts between sessions, so measure at x1 and then check the chosen exposure."""
+        key = [list(map(round, r)) for r in regions]
+        cached = getattr(self, '_neg_cache', None)
+        if cached and cached[1] == key and time.time() - cached[0] < NEG_CACHE_S:
+            return cached[2]
+        status('Measuring negative density for exposure…')
+        k = np.ones(3)
+        p = self._measure_frames(regions, self._exposure_patch(k), status, cancel)
+        k = k * NEG_TARGET * 65535 / np.maximum(p, 100)
+        for _ in range(2):
+            patch = self._exposure_patch(k)
+            status('Checking exposure R %.1f G %.1f B %.1f…' % tuple(np.clip(k, 1, NEG_MAX_GAIN)))
+            p = self._measure_frames(regions, patch, status, cancel)
+            ratio = NEG_TARGET * 65535 / np.maximum(p, 100)
+            if np.all((ratio > 0.8) & (ratio < 1.25) | (k >= NEG_MAX_GAIN) & (ratio > 1)):
+                break
+            k = k * ratio
+        patch = self._exposure_patch(k)
+        if p.max() > 0.95 * 65535:
+            self.events.put(('warn', 'Negative exposure: highlights near clipping (%s).' % p.round()))
+        self.events.put(('status', 'Negative exposure R %.2f G %.2f B %.2f (base %s)' % (
+            patch[18] / 4096, patch[19] / 4096, patch[20] / 4096, p.round())))
+        self._neg_cache = (time.time(), key, patch)
+        return patch
+
+    @staticmethod
+    def _negative_levels(results, frames, margin_mm, xdpi, ydpi):
+        """Roll-wide per-channel film base (hi) and densest point (lo), so every frame of the
+        batch gets the same inversion. hi comes from the whole crops (gaps between frames are bare
+        film base), lo from inside the pictures only (the crop edges may show the holder)."""
+        full, inner = [], []
+        for w, h, d in results:
+            a = np.frombuffer(d, '>u2').reshape(h, w, 3)
+            full.append(a[::4, ::4].reshape(-1, 3))
+            mx = int((margin_mm + 1.5) * xdpi / 25.4)
+            my = int((margin_mm + 1.5) * ydpi / 25.4)
+            if w > 2 * mx and h > 2 * my:
+                inner.append(a[my:h - my:4, mx:w - mx:4].reshape(-1, 3))
+        full = np.concatenate(full).astype(np.float32)
+        inner = np.concatenate(inner).astype(np.float32) if inner else full
+        # +2%: underexposed shadows sit right at base density and should not clip to black
+        hi = np.percentile(full, 99.9, axis=0) * 1.02
+        lo = np.percentile(inner, 0.05, axis=0)
+        return hi + 1, np.minimum(lo + 1, hi * 0.9)
+
     def _do_scan(self, frames, o, status, progress, cancel):
         os.makedirs(o['outdir'], exist_ok=True)
         xdpi, ydpi, fdpi = o['res']
+        negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW)
+        regions = [(f.x, f.y, f.w, f.h) for f in frames]
         gains = None
-        if o['neutral'] and o['source'] == 'film':
+        if negative:
+            self.scanner.gain_patch = self._negative_exposure(regions, status, cancel)
+        elif o['neutral'] and o['source'] == 'film':
             gains = self._lamp_gains(status, cancel)
         # una sola passata del carrello per tutti i fotogrammi
-        results = self.scanner.scan_regions([(f.x, f.y, f.w, f.h) for f in frames], xdpi,
-                                            o['source'], status=status, progress=progress,
-                                            cancel=cancel, bits=48, ydpi=ydpi)
+        try:
+            results = self.scanner.scan_regions(regions, xdpi, o['source'], status=status,
+                                                progress=progress, cancel=cancel, bits=48, ydpi=ydpi)
+        finally:
+            self.scanner.gain_patch = {}
+        neg_levels = None
+        if o['film'] == FILM_NEGATIVE:
+            status('Measuring film base…')
+            neg_levels = self._negative_levels(results, frames, o['margin'], xdpi, ydpi)
+            self.events.put(('status', 'Film base %s, densest %s' % (
+                neg_levels[0].round(), neg_levels[1].round())))
         saved = []
         for n, (w, h, data) in enumerate(results, 1):
             status('[%d/%d] Processing and saving…' % (n, len(results)))
             a = np.frombuffer(data, dtype='>u2').reshape(h, w, 3).astype(np.float32)
             if gains:
                 a *= np.array(gains, dtype=np.float32)
+            if neg_levels is not None:
+                # density per channel, 0 at film base, 1 at the densest point of the roll:
+                # removes the orange mask; log-encoded (flat) positive for post-processing
+                hi, lo = neg_levels
+                np.maximum(a, 1.0, out=a)
+                a = np.log(hi / a) / np.log(hi / lo)
+                a = np.clip(a, 0, 1) * 65535.0
             if o['levels']:
                 lo = np.percentile(a, 0.1, axis=(0, 1))
                 hi = np.percentile(a, 99.9, axis=(0, 1))
@@ -551,7 +687,7 @@ class App:
                 elif kind == 'preview':
                     img = ev[1]
                     self.preview_raw = img
-                    self.preview_img = auto_levels(img)  # solo per la visualizzazione
+                    self.preview_img = self._display_image(img)  # solo per la visualizzazione
                     try:
                         os.makedirs(STATE_DIR, exist_ok=True)
                         img.save(PREVIEW_FILE)

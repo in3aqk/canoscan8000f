@@ -22,6 +22,7 @@ LAMP_REF_AREA = (8000, 2600, 4000, 300)
 
 API_OPEN, API_CLOSE, API_INIT = 0, 2, 3
 API_LAMP, API_SETPARAM, API_SHADING, API_START, API_READ, API_END = 7, 9, 11, 12, 13, 14
+API_SET_GAIN, API_GET_GAIN = 20, 21
 
 ERRORS = {
     0x6b: "film adapter not found",
@@ -49,6 +50,8 @@ class Scanner:
         self._log = log or (lambda s: None)
         self.emu = None
         self.source = None      # 'film' | 'flatbed'
+        self.gain_patch = {}   # indice -> valore nella struttura guadagni (API 20/21)
+        self.film_byte = 4      # byte 8 della struttura lampada: 4 = positivo, 1 = negativo (da verificare)
         self.lock = threading.Lock()
 
     # ------------------------------------------------------------ base
@@ -82,14 +85,18 @@ class Scanner:
                 self.emu.api(API_CLOSE, timeout_s=60)
             except Exception:
                 pass
+            try:
+                self.emu.backend.close()
+            except Exception:
+                pass
             self.emu = None
 
     # ------------------------------------------------------------ lampada
     def prepare_lamp(self, source, status=lambda s: None, cancel=lambda: False):
         """Seleziona la sorgente e attende che la lampada sia stabile."""
         emu = self.emu
-        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 0, 0, 0, 4,
-                                            0, 0, 0, 0]))
+        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 0, 0, 0,
+                                            self.film_byte, 0, 0, 0, 0]))
         t0 = time.time()
         while True:
             if emu.api(API_LAMP, self._lamp, timeout_s=120):
@@ -124,7 +131,17 @@ class Scanner:
             if px < 8 or lines < 1:
                 raise ScanError('area too small')
             emu.uc.mem_write(self._param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) +
-                             bytes([4, 0, bits]) + bytes(0x24 - 19))
+                             bytes([4, 0, bits]) + bytes(0x20 - 19) +
+                             bytes([1 if self.gain_patch else 0]) + bytes(3))
+            if self.gain_patch:
+                g = emu.alloc(0x40)
+                emu.api(API_GET_GAIN, g)
+                vals = list(struct.unpack('>22H', emu.uc.mem_read(g, 0x2c)))
+                for i, v in self.gain_patch.items():
+                    vals[i] = v
+                emu.uc.mem_write(g, struct.pack('>22H', *vals))
+                self._check('gain', emu.api(API_SET_GAIN, g))
+                emu.free(g)
             self._check('parameters', emu.api(API_SETPARAM, self._param))
             status('Calibrating…')
             self._check('calibration', emu.api(API_SHADING, 1 if source == 'film' else 0,

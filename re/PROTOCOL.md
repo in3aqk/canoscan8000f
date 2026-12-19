@@ -54,6 +54,8 @@ Sequenza che produce una scansione (vedi `re/emu/run_scan.py`):
 | 5 | `GetScannerAbilityEx(buf)` | "CANON" "IX-24035H" "Toshiba2400", 2400×4800 dpi, area 0x4fc0×0x6da0 |
 | 7 | lampada/sorgente `(struct[13])` | byte3: 0 piano, 1 pellicola; byte5: LED IR; byte8: 4 colore. Ritorna 0 con errore 0xa4 finché scalda: richiamare (~40–80 s) |
 | 9 | `SetParameter(SCANPARAMETER[0x24])` | u16 BE: xres, yres, x, y, w, h (1/2400"), ..., byte 0x10 modo (0 b/n, 2 grigi, 4 colore), byte 0x12 bit (1/8/16/24/48) |
+| 20 | `SetAGData(struct[0x2c])` | 22 u16 BE, 0x1000 = ×1. Usata SOLO se SCANPARAMETER byte 0x20 = 1. idx 2 esposizione generale (≤0xffff), idx 18/19/20 esposizione R/G/B (≤0xee48). Da chiamare prima di 9 |
+| 21 | `GetAGData(struct[0x2c])` | valori iniziali: `1000 ffff 1000 … 76db … ee48 1000 1000 1000 0000` |
 | 11 | calibrazione shading `(sorgente)` | 1 pellicola, 0 piano; scrive `CNQ2403*.shd` nelle preferenze |
 | 12 | avvio scansione | calibrazione, buffer, `start_scanning` |
 | 13 | leggi dati `(0, buf, nbyte)` | RGB 8 bit interleaved |
@@ -61,3 +63,12 @@ Sequenza che produce una scansione (vedi `re/emu/run_scan.py`):
 | 2 | chiudi | |
 
 Codice errore corrente: `*(*(TOC-0x7f6c))`; errore interno `*(*(TOC-0x7f80))`.
+
+### Esposizione per i negativi (misurata il 2026-12-19)
+
+Con SCANPARAMETER byte 0x20 = 1 e `SetAGData` i canali G e B sono lineari con il valore
+(G ≈ 3900 livelli per ×1 su una zona di negativo) e indipendenti tra loro. Il rosso invece
+cambia da una sessione all'altra a parità di valori (×5: 47k, 12k, 16k), probabilmente per il
+guadagno analogico scelto durante la calibrazione: l'app misura a ×1, poi verifica l'esposizione
+scelta (`app/main.py`, `_negative_exposure`) e mira al 60% del fondo scala.
+Il byte 8 della struttura della lampada (tipo pellicola) non cambia l'esposizione.

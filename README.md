@@ -20,6 +20,18 @@ brew install libusb
 3. **Scan frames**: default is 2400 dpi, TIFF 16 bit, no auto levels, lamp colour cast removed
    (measured through the lid's calibration window) – a neutral starting point for post-processing.
 
+Frames are found automatically after the preview: slides in mounts, and film strips are cut
+into frames by fitting the regular spacing of the gaps between frames. The positions are
+remembered, so the next holder can be scanned with the same frames. All frames are read in one
+carriage pass.
+
+**Colour negatives** (Film: *Colour negative*): the exposure is set per channel from a quick
+measuring pass, so the orange film base is about 60% of full scale in each channel. The negative
+is then inverted in density space, with the film base and the densest point measured over the
+whole batch, so every frame of a roll gets the same conversion. The result is a flat,
+log-encoded positive without the orange mask, meant for post-processing. *Colour negative (raw)*
+saves the exposed negative without inversion, for your own conversion tools.
+
 ## How it works
 
 The scanner is a Genesys Logic **GL640** USB-to-EPP bridge in front of Canon's scanner ASIC,
