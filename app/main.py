@@ -51,7 +51,8 @@ ROTATIONS = {'None': 0, '90° clockwise': -1, '180°': 2, '90° counter-clockwis
 FILE_TYPES = {'TIFF 16 bit': '.tif', 'TIFF 8 bit': '.tif', 'JPEG 8 bit': '.jpg'}
 FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW = 'Positive (slides)', 'Colour negative', 'Colour negative (raw)'
 FILM_NEGATIVE_FINISHED = 'Colour negative (finished)'
-FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE_FINISHED, FILM_NEGATIVE, FILM_NEGATIVE_RAW]
+FILM_BW_NEGATIVE = 'B&W negative'
+FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE_FINISHED, FILM_NEGATIVE, FILM_NEGATIVE_RAW, FILM_BW_NEGATIVE]
 FINISH_CONTRAST = 1.3   # densita' -> luce: 10^(1.3 x) (circa 4 stop di gamma dinamica)
 NEG_TARGET = 0.6       # film base at ~60% of full scale: headroom for the unstable red channel
 NEG_MAX_GAIN = 14.5    # exposure struct limit is 0xee48 (x14.9)
@@ -609,7 +610,7 @@ class App:
         holder, left out of the measure), density back to linear light, display gamma 2.2."""
         h, w = x.shape[:2]
         my, mx = h // 12, w // 12
-        inner = x[my:h - my:2, mx:w - mx:2].reshape(-1, 3)
+        inner = x[my:h - my:2, mx:w - mx:2].reshape(-1, x.shape[-1])
         b = np.percentile(inner, 0.2, axis=0)
         t = np.percentile(inner, 99.8, axis=0)
         y = np.clip((x - b) / np.maximum(t - b, 1e-3), 0, 1)
@@ -655,7 +656,12 @@ class App:
         stamp = time.strftime('%Y%m%d_%H%M%S')  # one date_time for the whole batch
         os.makedirs(o['outdir'], exist_ok=True)
         xdpi, ydpi, fdpi = o['res']
-        negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW, FILM_NEGATIVE_FINISHED)
+        negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW, FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE)
+        grey = o['film'] == FILM_BW_NEGATIVE
+        if grey and o['dust']:
+            o['dust'] = False
+            self.events.put(('warn', 'Dust removal is off: black-and-white silver film blocks '
+                                     'infrared, the picture would be taken for dust.'))
         regions = [(f.x, f.y, f.w, f.h) for f in frames]
         gains = None
         if negative:
@@ -679,7 +685,7 @@ class App:
                                      'but Film is set to "Positive (slides)": they are saved '
                                      'uninverted. Choose "Colour negative" and scan again.'))
         neg_levels = None
-        if o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_FINISHED):
+        if o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE):
             status('Measuring film base…')
             neg_levels = self._negative_levels(results, frames, o['margin'], xdpi, ydpi)
             self.events.put(('status', 'Film base %s, densest %s' % (
@@ -706,30 +712,36 @@ class App:
                 np.maximum(a, 1.0, out=a)
                 a = np.log(hi / a) / np.log(hi / lo)
                 a = np.clip(a, 0, 1)
-                if o['film'] == FILM_NEGATIVE_FINISHED:
+                if grey:  # B&W: the three channels see the same silver image
+                    a = a.mean(axis=-1, keepdims=True)
+                if o['film'] in (FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE):
                     a = self._finish_negative(a)
                 a *= 65535.0
-            if o['levels'] and o['film'] != FILM_NEGATIVE_FINISHED:
+            if o['levels'] and o['film'] not in (FILM_NEGATIVE_FINISHED, FILM_BW_NEGATIVE):
                 lo = np.percentile(a, 0.1, axis=(0, 1))
                 hi = np.percentile(a, 99.9, axis=(0, 1))
                 a = (a - lo) * (65535.0 / np.maximum(hi - lo, 1))
             if xdpi != ydpi:  # 2400x4800: porta i pixel a quadrati interpolando in orizzontale
                 a = np.stack([np.asarray(Image.fromarray(a[..., c], 'F').resize(
-                    (w * ydpi // xdpi, h), Image.Resampling.LANCZOS)) for c in range(3)], axis=-1)
+                    (w * ydpi // xdpi, h), Image.Resampling.LANCZOS)) for c in range(a.shape[-1])],
+                    axis=-1)
             k = ROTATIONS[o['rotation']]
             if k:
                 a = np.rot90(a, k)
             if o['mirror']:
                 a = a[:, ::-1]
             a16 = np.clip(a + 0.5, 0, 65535).astype(np.uint16)
+            if a16.shape[-1] == 1:
+                a16 = a16[..., 0]
             del a
             path = self._next_path(o['outdir'], o['prefix'], stamp,
                                    n if len(results) > 1 else 0, FILE_TYPES[o['ftype']])
             if o['ftype'] == 'TIFF 16 bit':
-                tifffile.imwrite(path, a16, photometric='rgb', resolution=(fdpi, fdpi),
+                tifffile.imwrite(path, a16, photometric='minisblack' if a16.ndim == 2 else 'rgb',
+                                 resolution=(fdpi, fdpi),
                                  resolutionunit='INCH', software='canoscan8000f')
             else:
-                img = Image.fromarray((a16 >> 8).astype(np.uint8), 'RGB')
+                img = Image.fromarray((a16 >> 8).astype(np.uint8), 'L' if a16.ndim == 2 else 'RGB')
                 if o['ftype'] == 'JPEG 8 bit':
                     img.save(path, quality=95, dpi=(fdpi, fdpi))
                 else:

@@ -45,6 +45,11 @@ log-encoded positive without the orange mask, meant for post-processing. *Colour
 the usual touches. *Colour negative (raw)* saves the exposed negative without inversion, for your
 own conversion tools.
 
+**Black-and-white negatives** (Film: *B&W negative*): inverted like colour negatives, then
+saved as a ready-to-use 16-bit greyscale positive. Frame detection also finds dense negatives
+and ignores the glow of empty mask windows; frames can always be placed by hand (*Free area* or a
+fixed format, click to add, drag to move).
+
 **Dust removal** (*Remove dust*): after the colour pass the carriage makes a second pass with
 the film adapter's infrared LED. Colour film dyes are almost transparent to infrared, dust and
 scratches are not, so the IR scan is a map of the defects; they are filled in from the

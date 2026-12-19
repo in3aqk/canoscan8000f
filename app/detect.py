@@ -16,6 +16,21 @@ THRESHOLD = 5            # raw 8-bit value; holder/mount are 0..2
 DILATE_MM = 1.5
 MIN_FILL = 0.45          # picture regions are mostly lit; mount edge rings are not
 CLEAR_LEVEL = 200        # median above this = bare lamp (calibration window, empty slot)
+DENSE_MM = 1.0           # local mean radius for dense film
+DENSE_LEVEL = 0.6        # local mean above this = film, even if every pixel is 1..2
+GLOW_MM = 30.0           # sideways reach of the light scattered from bare lamp areas
+
+
+def _box_mean(a, r):
+    """Mean over a (2r+1) square (edges replicated)."""
+    k = 2 * r + 1
+    for axis in (0, 1):
+        pad = [(0, 0), (0, 0)]
+        pad[axis] = (r + 1, r)
+        c = np.cumsum(np.pad(a, pad, mode='edge'), axis=axis, dtype=np.float64)
+        a = ((np.take(c, range(k, c.shape[axis]), axis=axis)
+              - np.take(c, range(0, c.shape[axis] - k), axis=axis)) / k).astype(np.float32)
+    return a
 
 
 def _label(mask):
@@ -101,7 +116,39 @@ def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0, frame_mm=Non
     rgb = np.asarray(preview.convert('RGB'))
     lum = rgb.max(axis=2)
     # the holder is most of the bed: its level (noise, exposure) sets the threshold
-    lit = lum > max(THRESHOLD, 2.5 * float(np.median(lum)) + 2)
+    thr = max(THRESHOLD, 2.5 * float(np.median(lum)) + 2)
+    lit = lum > thr
+    # dense negatives (black-and-white especially) read 1..2 where the holder reads 0: on a
+    # local mean over ~2 mm they still stand out from it
+    local = _box_mean(lum.astype(np.float32), max(1, int(DENSE_MM * px_per_mm)))
+    dense = local > max(DENSE_LEVEL, 3.0 * float(np.median(local)) + 0.3)
+    # bare lamp (calibration window, empty slot or empty part of a mask window): not a frame.
+    # Its light spreads sideways along the sensor line and lifts the holder beside it, so near
+    # it (same rows) only clearly lit pixels count. A piece of film lying in it shows as a
+    # darker block.
+    clear = lum > CLEAR_LEVEL
+    side = int(GLOW_MM * px_per_mm)
+    glow = np.asarray(Image.fromarray((clear * 255).astype(np.uint8)).filter(
+        ImageFilter.MaxFilter(3)).resize((lum.shape[1], lum.shape[0]))) > 0
+    glow = np.cumsum(np.pad(glow, ((0, 0), (side + 1, side))), axis=1, dtype=np.int32)
+    glow = (glow[:, 2 * side + 1:] - glow[:, :-2 * side - 1]) > 0
+    pieces = []
+    for cy0, cx0, cy1, cx1, _ in _label(clear):
+        if min(cy1 - cy0, cx1 - cx0) < MIN_SIDE_MM * px_per_mm:
+            continue
+        sub = lum[cy0:cy1, cx0:cx1]
+        film = (sub < 0.6 * CLEAR_LEVEL) & (sub > thr)
+        film = np.asarray(Image.fromarray((film * 255).astype(np.uint8)).filter(
+            ImageFilter.MinFilter(3))) > 0  # drop the soft edges of the window
+        for fy0, fx0, fy1, fx1, n in _label(film):
+            if (min(fy1 - fy0, fx1 - fx0) >= MIN_SIDE_MM * px_per_mm
+                    and n >= MIN_FILL * (fy1 - fy0) * (fx1 - fx0)):
+                pieces.append((cy0 + fy0, cx0 + fx0, film[fy0:fy1, fx0:fx1]))
+    lit |= dense & ~glow
+    lit &= ~(glow & (lum <= 2 * thr))
+    lit &= ~clear
+    for py, px, m in pieces:
+        lit[py:py + m.shape[0], px:px + m.shape[1]] |= m
     k = max(3, int(DILATE_MM * px_per_mm) * 2 + 1)
     grown = np.asarray(Image.fromarray((lit * 255).astype(np.uint8)).filter(ImageFilter.MaxFilter(k))) > 0
     frames, mounts, strips = [], [], []
@@ -114,8 +161,6 @@ def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0, frame_mm=Non
             # bright edge ring of a slide mount (light leaking around the 50x50 mm mount)
             if 40 <= w_mm <= 60 and 40 <= h_mm <= 60:
                 mounts.append((x0, y0, x1, y1))
-            continue
-        if np.median(lum[y0:y1, x0:x1][box]) > CLEAR_LEVEL:
             continue
         # tighten to the lit pixels (undo the dilation)
         rows, cols = np.nonzero(box.any(axis=1))[0], np.nonzero(box.any(axis=0))[0]
