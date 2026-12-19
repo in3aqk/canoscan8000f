@@ -65,4 +65,21 @@ library image exported with Ghidra (`re/ghidra_scripts/ExportImage.java`) into `
 
 ## License
 
-MIT – see [LICENSE](LICENSE). Not affiliated with or endorsed by Canon.
+Zero-Clause BSD (0BSD) – see [LICENSE](LICENSE): use, copy, modify and distribute freely,
+no attribution required. Not affiliated with or endorsed by Canon.
+
+This repository contains only original code. The dependencies are installed separately and
+keep their own licences:
+
+| Dependency | Licence | Notes |
+|---|---|---|
+| [libusb](https://libusb.info) | LGPL-2.1-or-later | linked dynamically (Homebrew) |
+| [Unicorn](https://www.unicorn-engine.org) | engine GPL-2.0, Python binding BSD | runs Canon's driver code; a bundled app shipping Unicorn must follow GPL-2.0 for that bundle |
+| [PyUSB](https://github.com/pyusb/pyusb) | BSD-3-Clause | |
+| [NumPy](https://numpy.org) | BSD-3-Clause | |
+| [Pillow](https://python-pillow.org) | MIT-CMU | |
+| [tifffile](https://github.com/cgohlke/tifffile) | BSD-3-Clause | |
+| Python / Tkinter | PSF / Tcl-Tk licence | |
+
+Canon's driver files are not included and are not covered by this licence: get them from
+Canon (see above). The planned native C++ driver will remove the Unicorn dependency.
