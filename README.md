@@ -3,7 +3,22 @@
 A native macOS driver and app for the **Canon CanoScan 8000F** film/flatbed scanner
 (USB `04a9:220f`), which has no driver on modern macOS and is not supported by SANE or VueScan.
 
-Status: **work in progress** – USB transport decoded and talking to the scanner; scanning not done yet.
+Status: **working** – film/slide and flatbed scanning up to 2400 dpi optical, 48-bit (16 bit per
+channel) neutral TIFF output, through a tkinter app. The scan engine currently runs Canon's
+original PowerPC driver library in an emulator; a native C++ driver is in progress.
+
+## App
+
+```sh
+brew install libusb
+./run_app.sh
+```
+
+1. Choose *Film / slides* or *Flatbed* and press **Preview**.
+2. Pick a format (35 mm slide/strip, half frame, 6×4.5, 6×6, 6×7, 6×9, Minox, or free area) and
+   click the frames on the preview; drag to adjust.
+3. **Scan frames**: default is 2400 dpi, TIFF 16 bit, no auto levels, lamp colour cast removed
+   (measured through the lid's calibration window) – a neutral starting point for post-processing.
 
 ## How it works
 
@@ -13,6 +28,7 @@ Mac OS X driver (ScanGear CS 8.1.2, PowerPC) – see [re/PROTOCOL.md](re/PROTOCO
 
 | Path | What |
 |---|---|
+| `app/` | tkinter app (`main.py`) and scan backend (`backend.py`) |
 | `src/gl640.*` | C++ USB transport (libusb): vendor requests, register read/write, bulk transfers |
 | `tools/probe.cpp` | lists Canon USB devices and descriptors |
 | `tools/status.cpp` | read-only status: carriage, lamps, film adapter, lock |

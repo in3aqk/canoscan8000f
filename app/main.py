@@ -1,0 +1,507 @@
+"""CanoScan 8000F – app di scansione per macOS (tkinter).
+
+Anteprima del piano, selezione dei fotogrammi (formati predefiniti o area libera),
+scansione in sequenza e salvataggio in TIFF/PNG/JPEG.
+"""
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+import numpy as np
+import tifffile
+from PIL import Image, ImageTk
+
+from backend import BED_H, BED_W, UNITS, Cancelled, Scanner, ScanError
+
+PREVIEW_DPI = 75
+MM = UNITS / 25.4  # unita' scanner per millimetro
+
+# formati: nome -> (larghezza mm, altezza mm), None = area libera
+FORMATS = {
+    'Free area': None,
+    '35 mm slide (36×24)': (36.0, 24.0),
+    '35 mm strip (36×24)': (36.0, 24.0),
+    '35 mm half frame (18×24)': (18.0, 24.0),
+    '6×4,5 (56×41,5)': (56.0, 41.5),
+    '6×6 (56×56)': (56.0, 56.0),
+    '6×7 (56×69)': (56.0, 69.0),
+    '6×9 (56×84)': (56.0, 84.0),
+    'Minox (8×11)': (11.0, 8.0),
+}
+# etichetta -> (dpi orizzontali, dpi verticali, dpi del file)
+RESOLUTIONS = {
+    '300': (300, 300, 300),
+    '600': (600, 600, 600),
+    '1200': (1200, 1200, 1200),
+    '2400 (optical, true maximum)': (2400, 2400, 2400),
+    '4800 (2400×4800, horizontal interpolated)': (2400, 4800, 4800),
+}
+DEFAULT_RES = '2400 (optical, true maximum)'
+ROTATIONS = {'None': 0, '90° clockwise': -1, '180°': 2, '90° counter-clockwise': 1}  # np.rot90 k
+FILE_TYPES = {'TIFF 16 bit': '.tif', 'TIFF 8 bit': '.tif', 'JPEG 8 bit': '.jpg'}
+
+
+def auto_levels(img, clip=0.001):
+    """Stira ogni canale tra i percentili clip e 1-clip."""
+    luts = []
+    n = img.width * img.height
+    for ch in range(3):
+        hist = img.histogram()[ch * 256:(ch + 1) * 256]
+        lo, hi, acc = 0, 255, 0
+        for i, c in enumerate(hist):
+            acc += c
+            if acc > n * clip:
+                lo = i
+                break
+        acc = 0
+        for i in range(255, -1, -1):
+            acc += hist[i]
+            if acc > n * clip:
+                hi = i
+                break
+        if hi <= lo:
+            lo, hi = 0, 255
+        luts += [min(255, max(0, round((v - lo) * 255 / (hi - lo)))) for v in range(256)]
+    return img.point(luts)
+
+
+class Frame:
+    """Area da scansionare, in unita' dello scanner (1/2400")."""
+    def __init__(self, x, y, w, h):
+        self.x, self.y, self.w, self.h = x, y, w, h
+
+    def label(self):
+        return '%.1f×%.1f mm @ %.1f, %.1f' % (self.w / MM, self.h / MM, self.x / MM, self.y / MM)
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title('CanoScan 8000F')
+        root.geometry('1180x900')
+        self.scanner = Scanner()
+        self.jobs = queue.Queue()
+        self.events = queue.Queue()
+        self.cancel_flag = threading.Event()
+        self.busy = False
+        self.preview_img = None      # PIL, a PREVIEW_DPI
+        self.photo = None
+        self.scale = 1.0             # pixel canvas per pixel anteprima
+        self.frames = []
+        self.selected = None
+        self.drag = None
+        self._build_ui()
+        threading.Thread(target=self._worker, daemon=True).start()
+        root.after(100, self._poll)
+        root.protocol('WM_DELETE_WINDOW', self._quit)
+
+    # ------------------------------------------------------------------ UI
+    def _build_ui(self):
+        root = self.root
+        main = ttk.Frame(root, padding=6)
+        main.pack(fill='both', expand=True)
+        self.canvas = tk.Canvas(main, bg='#202020', highlightthickness=0, cursor='crosshair')
+        self.canvas.pack(side='left', fill='both', expand=True)
+        self.canvas.bind('<Configure>', lambda e: self._redraw())
+        self.canvas.bind('<ButtonPress-1>', self._on_press)
+        self.canvas.bind('<B1-Motion>', self._on_drag)
+        self.canvas.bind('<ButtonRelease-1>', self._on_release)
+        root.bind('<BackSpace>', lambda e: self._delete_frame())
+        root.bind('<Delete>', lambda e: self._delete_frame())
+
+        side = ttk.Frame(main, padding=(10, 0, 0, 0), width=300)
+        side.pack(side='right', fill='y')
+
+        box = ttk.LabelFrame(side, text='Original', padding=6)
+        box.pack(fill='x', pady=4)
+        self.source = tk.StringVar(value='film')
+        ttk.Radiobutton(box, text='Film / slides (lid lamp)', value='film',
+                        variable=self.source).pack(anchor='w')
+        ttk.Radiobutton(box, text='Flatbed (documents, prints)', value='flatbed',
+                        variable=self.source).pack(anchor='w')
+        self.btn_preview = ttk.Button(box, text='Preview', command=self._preview)
+        self.btn_preview.pack(fill='x', pady=(6, 0))
+
+        box = ttk.LabelFrame(side, text='Frames', padding=6)
+        box.pack(fill='x', pady=4)
+        ttk.Label(box, text='Format').pack(anchor='w')
+        self.fmt = tk.StringVar(value='35 mm slide (36×24)')
+        ttk.Combobox(box, textvariable=self.fmt, values=list(FORMATS), state='readonly').pack(fill='x')
+        row = ttk.Frame(box)
+        row.pack(fill='x', pady=4)
+        self.vertical = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row, text='Portrait', variable=self.vertical).pack(side='left')
+        ttk.Label(row, text='  margin mm').pack(side='left')
+        self.margin = tk.DoubleVar(value=1.0)
+        ttk.Spinbox(row, from_=0, to=10, increment=0.5, width=5, textvariable=self.margin).pack(side='left')
+        ttk.Label(box, text='Click the preview to add a frame.\nDrag a frame to move it.\n'
+                            'In "Free area" drag to draw.\n⌫ deletes the selected frame.',
+                  foreground='#666').pack(anchor='w', pady=(0, 4))
+        self.listbox = tk.Listbox(box, height=8, exportselection=False)
+        self.listbox.pack(fill='x')
+        self.listbox.bind('<<ListboxSelect>>', self._on_list_select)
+        row = ttk.Frame(box)
+        row.pack(fill='x', pady=(4, 0))
+        ttk.Button(row, text='Delete', command=self._delete_frame).pack(side='left', expand=True, fill='x')
+        ttk.Button(row, text='Clear', command=self._clear_frames).pack(side='left', expand=True, fill='x')
+
+        box = ttk.LabelFrame(side, text='Scan', padding=6)
+        box.pack(fill='x', pady=4)
+        grid = ttk.Frame(box)
+        grid.pack(fill='x')
+        ttk.Label(grid, text='Resolution (dpi)').grid(row=0, column=0, sticky='w')
+        self.dpi = tk.StringVar(value=DEFAULT_RES)
+        ttk.Combobox(grid, textvariable=self.dpi, values=list(RESOLUTIONS), width=24,
+                     state='readonly').grid(row=0, column=1, sticky='e')
+        ttk.Label(grid, text='Rotation').grid(row=1, column=0, sticky='w')
+        self.rotation = tk.StringVar(value='None')
+        ttk.Combobox(grid, textvariable=self.rotation, values=list(ROTATIONS), width=13,
+                     state='readonly').grid(row=1, column=1, sticky='e')
+        grid.columnconfigure(1, weight=1)
+        self.mirror = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text='Mirror (emulsion side up)', variable=self.mirror).pack(anchor='w')
+        self.neutral = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text='Remove lamp colour cast (film)',
+                        variable=self.neutral).pack(anchor='w')
+        self.levels = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text='Auto levels (off for post-processing)',
+                        variable=self.levels).pack(anchor='w')
+        self.est = ttk.Label(box, text='', foreground='#666')
+        self.est.pack(anchor='w')
+
+        box = ttk.LabelFrame(side, text='Output', padding=6)
+        box.pack(fill='x', pady=4)
+        self.outdir = tk.StringVar(value=os.path.expanduser('~/Pictures/CanoScan'))
+        row = ttk.Frame(box)
+        row.pack(fill='x')
+        ttk.Entry(row, textvariable=self.outdir).pack(side='left', fill='x', expand=True)
+        ttk.Button(row, text='…', width=3, command=self._choose_dir).pack(side='left')
+        row = ttk.Frame(box)
+        row.pack(fill='x', pady=(4, 0))
+        ttk.Label(row, text='Name').pack(side='left')
+        self.basename = tk.StringVar(value='scan')
+        ttk.Entry(row, textvariable=self.basename, width=14).pack(side='left', padx=4)
+        self.ftype = tk.StringVar(value='TIFF 16 bit')
+        ttk.Combobox(row, textvariable=self.ftype, values=list(FILE_TYPES), width=10,
+                     state='readonly').pack(side='left')
+
+        self.btn_scan = ttk.Button(side, text='Scan frames', command=self._scan)
+        self.btn_scan.pack(fill='x', pady=(10, 4))
+        self.btn_cancel = ttk.Button(side, text='Cancel', command=self.cancel_flag.set, state='disabled')
+        self.btn_cancel.pack(fill='x')
+        self.progress = ttk.Progressbar(side, maximum=1.0)
+        self.progress.pack(fill='x', pady=6)
+        self.status = ttk.Label(side, text='Ready. Press "Preview".', wraplength=280)
+        self.status.pack(anchor='w')
+
+        for v in (self.dpi, self.fmt, self.ftype):
+            v.trace_add('write', lambda *a: self._update_estimate())
+
+    # ---------------------------------------------------------- geometria
+    def _units_per_canvas_px(self):
+        return UNITS / PREVIEW_DPI / self.scale
+
+    def _to_units(self, cx, cy):
+        k = self._units_per_canvas_px()
+        return cx * k, cy * k
+
+    def _to_canvas(self, ux, uy):
+        k = self._units_per_canvas_px()
+        return ux / k, uy / k
+
+    def _frame_at(self, ux, uy):
+        for i in range(len(self.frames) - 1, -1, -1):
+            f = self.frames[i]
+            if f.x <= ux <= f.x + f.w and f.y <= uy <= f.y + f.h:
+                return i
+        return None
+
+    def _preset_size(self):
+        size = FORMATS[self.fmt.get()]
+        if size is None:
+            return None
+        w, h = size
+        if self.vertical.get():
+            w, h = h, w
+        m = self.margin.get()
+        return (w + 2 * m) * MM, (h + 2 * m) * MM
+
+    # ---------------------------------------------------------- disegno
+    def _redraw(self):
+        c = self.canvas
+        c.delete('all')
+        if self.preview_img is None:
+            c.create_text(c.winfo_width() // 2, c.winfo_height() // 2, fill='#888',
+                          text='No preview')
+            return
+        cw, ch = max(c.winfo_width(), 50), max(c.winfo_height(), 50)
+        iw, ih = self.preview_img.size
+        self.scale = min(cw / iw, ch / ih)
+        disp = self.preview_img.resize((int(iw * self.scale), int(ih * self.scale)),
+                                       Image.Resampling.LANCZOS)
+        self.photo = ImageTk.PhotoImage(disp)
+        c.create_image(0, 0, anchor='nw', image=self.photo)
+        for i, f in enumerate(self.frames):
+            x0, y0 = self._to_canvas(f.x, f.y)
+            x1, y1 = self._to_canvas(f.x + f.w, f.y + f.h)
+            col = '#ffcc00' if i == self.selected else '#33aaff'
+            c.create_rectangle(x0, y0, x1, y1, outline=col, width=2)
+            c.create_text(x0 + 4, y0 + 2, anchor='nw', text=str(i + 1), fill=col,
+                          font=('Helvetica', 12, 'bold'))
+
+    def _refresh_list(self):
+        self.listbox.delete(0, 'end')
+        for i, f in enumerate(self.frames):
+            self.listbox.insert('end', '%d  %s' % (i + 1, f.label()))
+        if self.selected is not None:
+            self.listbox.selection_set(self.selected)
+        self._redraw()
+        self._update_estimate()
+
+    def _update_estimate(self):
+        dpi = RESOLUTIONS[self.dpi.get()][2]
+        if not self.frames:
+            self.est.config(text='')
+            return
+        f = self.frames[self.selected if self.selected is not None else 0]
+        w, h = int(f.w * dpi / UNITS), int(f.h * dpi / UNITS)
+        bpp = 6 if '16' in self.ftype.get() else 3
+        self.est.config(text='Frame: %d × %d pixels (%.0f MB)' % (w, h, w * h * bpp / 1e6))
+
+    # ---------------------------------------------------------- mouse
+    def _on_press(self, ev):
+        if self.preview_img is None or self.busy:
+            return
+        ux, uy = self._to_units(ev.x, ev.y)
+        i = self._frame_at(ux, uy)
+        if i is not None:
+            self.selected = i
+            f = self.frames[i]
+            self.drag = ('move', i, ux - f.x, uy - f.y)
+        elif self._preset_size() is None:
+            self.frames.append(Frame(ux, uy, 1, 1))
+            self.selected = len(self.frames) - 1
+            self.drag = ('draw', self.selected, ux, uy)
+        else:
+            w, h = self._preset_size()
+            self.frames.append(Frame(ux - w / 2, uy - h / 2, w, h))
+            self.selected = len(self.frames) - 1
+            self._clamp(self.frames[-1])
+            self.drag = ('move', self.selected, w / 2, h / 2)
+        self._refresh_list()
+
+    def _on_drag(self, ev):
+        if not self.drag:
+            return
+        ux, uy = self._to_units(ev.x, ev.y)
+        kind, i, a, b = self.drag
+        f = self.frames[i]
+        if kind == 'move':
+            f.x, f.y = ux - a, uy - b
+        else:
+            f.x, f.y = min(a, ux), min(b, uy)
+            f.w, f.h = abs(ux - a), abs(uy - b)
+        self._clamp(f)
+        self._redraw()
+
+    def _on_release(self, ev):
+        if self.drag and self.drag[0] == 'draw':
+            f = self.frames[self.drag[1]]
+            if f.w < 2 * MM or f.h < 2 * MM:
+                del self.frames[self.drag[1]]
+                self.selected = None
+        self.drag = None
+        self._refresh_list()
+
+    def _clamp(self, f):
+        f.w, f.h = min(f.w, BED_W), min(f.h, BED_H)
+        f.x = min(max(0, f.x), BED_W - f.w)
+        f.y = min(max(0, f.y), BED_H - f.h)
+
+    def _on_list_select(self, ev):
+        sel = self.listbox.curselection()
+        self.selected = sel[0] if sel else None
+        self._redraw()
+        self._update_estimate()
+
+    def _delete_frame(self):
+        if self.selected is not None and not self.busy:
+            del self.frames[self.selected]
+            self.selected = None
+            self._refresh_list()
+
+    def _clear_frames(self):
+        if not self.busy:
+            self.frames, self.selected = [], None
+            self._refresh_list()
+
+    def _choose_dir(self):
+        d = filedialog.askdirectory(initialdir=self.outdir.get())
+        if d:
+            self.outdir.set(d)
+
+    # ---------------------------------------------------------- lavori
+    def _set_busy(self, busy):
+        self.busy = busy
+        st = 'disabled' if busy else 'normal'
+        self.btn_preview.config(state=st)
+        self.btn_scan.config(state=st)
+        self.btn_cancel.config(state='normal' if busy else 'disabled')
+        if busy:
+            self.cancel_flag.clear()
+
+    def _preview(self):
+        self._set_busy(True)
+        self.jobs.put(('preview', self.source.get()))
+
+    def _scan(self):
+        if not self.frames:
+            messagebox.showinfo('CanoScan 8000F', 'Add at least one frame by clicking the preview.')
+            return
+        opts = dict(res=RESOLUTIONS[self.dpi.get()], source=self.source.get(),
+                    rotation=self.rotation.get(), mirror=self.mirror.get(), levels=self.levels.get(),
+                    neutral=self.neutral.get(), outdir=self.outdir.get(),
+                    base=self.basename.get() or 'scan', ftype=self.ftype.get())
+        frames = [Frame(f.x, f.y, f.w, f.h) for f in self.frames]
+        self._set_busy(True)
+        self.jobs.put(('scan', frames, opts))
+
+    def _worker(self):
+        """Thread di lavoro: unico a parlare con lo scanner."""
+        post = self.events.put
+        status = lambda s: post(('status', s))
+        progress = lambda f: post(('progress', f))
+        cancel = self.cancel_flag.is_set
+        while True:
+            job = self.jobs.get()
+            if job[0] == 'quit':
+                self.scanner.close()
+                post(('closed',))
+                return
+            try:
+                if job[0] == 'preview':
+                    w, h, data = self.scanner.preview(job[1], PREVIEW_DPI, status=status,
+                                                      progress=progress, cancel=cancel)
+                    post(('preview', Image.frombytes('RGB', (w, h), data)))
+                elif job[0] == 'scan':
+                    self._do_scan(job[1], job[2], status, progress, cancel)
+            except Cancelled:
+                post(('done', 'Cancelled.'))
+            except ScanError as e:
+                post(('error', str(e)))
+            except Exception as e:  # noqa: BLE001
+                post(('error', '%s: %s' % (type(e).__name__, e)))
+
+    def _do_scan(self, frames, o, status, progress, cancel):
+        os.makedirs(o['outdir'], exist_ok=True)
+        xdpi, ydpi, fdpi = o['res']
+        gains = None
+        if o['neutral'] and o['source'] == 'film':
+            status('Measuring lamp (calibration window)…')
+            med, sat = self.scanner.measure_lamp(status=status, cancel=cancel)
+            if min(med) < 20000 or sat > 0.05:
+                self.events.put(('warn', 'Lamp measurement unreliable (medians %s): '
+                                         'saving without cast removal.' % [round(m) for m in med]))
+            else:
+                ref = min(med)
+                gains = [ref / m for m in med]
+                self.events.put(('status', 'Lamp RGB %s → gains %s' % (
+                    [round(m) for m in med], ['%.3f' % g for g in gains])))
+        saved = []
+        for n, f in enumerate(frames, 1):
+            sub = lambda s, n=n: status('[%d/%d] %s' % (n, len(frames), s))
+            prog = lambda x, n=n: progress(((n - 1) + x) / len(frames))
+            w, h, data = self.scanner.scan((f.x, f.y, f.w, f.h), xdpi, o['source'], status=sub,
+                                           progress=prog, cancel=cancel, bits=48, ydpi=ydpi)
+            sub('Processing and saving…')
+            a = np.frombuffer(data, dtype='>u2').reshape(h, w, 3).astype(np.float32)
+            if gains:
+                a *= np.array(gains, dtype=np.float32)
+            if o['levels']:
+                lo = np.percentile(a, 0.1, axis=(0, 1))
+                hi = np.percentile(a, 99.9, axis=(0, 1))
+                a = (a - lo) * (65535.0 / np.maximum(hi - lo, 1))
+            if xdpi != ydpi:  # 2400x4800: porta i pixel a quadrati interpolando in orizzontale
+                a = np.stack([np.asarray(Image.fromarray(a[..., c], 'F').resize(
+                    (w * ydpi // xdpi, h), Image.Resampling.LANCZOS)) for c in range(3)], axis=-1)
+            k = ROTATIONS[o['rotation']]
+            if k:
+                a = np.rot90(a, k)
+            if o['mirror']:
+                a = a[:, ::-1]
+            a16 = np.clip(a + 0.5, 0, 65535).astype(np.uint16)
+            path = self._next_path(o['outdir'], o['base'], FILE_TYPES[o['ftype']])
+            if o['ftype'] == 'TIFF 16 bit':
+                tifffile.imwrite(path, a16, photometric='rgb', resolution=(fdpi, fdpi),
+                                 resolutionunit='INCH', software='canoscan8000f')
+            else:
+                img = Image.fromarray((a16 >> 8).astype(np.uint8), 'RGB')
+                if o['ftype'] == 'JPEG 8 bit':
+                    img.save(path, quality=95, dpi=(fdpi, fdpi))
+                else:
+                    img.save(path, dpi=(fdpi, fdpi))
+            saved.append(path)
+            self.events.put(('status', 'Saved %s' % os.path.basename(path)))
+        self.events.put(('done', 'Done: %d file(s) in %s' % (len(saved), o['outdir'])))
+
+    @staticmethod
+    def _next_path(d, base, ext):
+        i = 1
+        while True:
+            p = os.path.join(d, '%s_%03d%s' % (base, i, ext))
+            if not os.path.exists(p):
+                return p
+            i += 1
+
+    def _poll(self):
+        try:
+            while True:
+                ev = self.events.get_nowait()
+                kind = ev[0]
+                if kind == 'status':
+                    self.status.config(text=ev[1])
+                elif kind == 'progress':
+                    self.progress['value'] = ev[1]
+                elif kind == 'preview':
+                    img = ev[1]
+                    self.preview_img = auto_levels(img)  # solo per la visualizzazione
+                    self._set_busy(False)
+                    self.status.config(text='Preview ready. Click the frames to scan.')
+                    self._redraw()
+                elif kind == 'done':
+                    self._set_busy(False)
+                    self.status.config(text=ev[1])
+                elif kind == 'warn':
+                    messagebox.showwarning('CanoScan 8000F', ev[1])
+                elif kind == 'error':
+                    self._set_busy(False)
+                    self.status.config(text='Error: ' + ev[1])
+                    messagebox.showerror('CanoScan 8000F', ev[1])
+                elif kind == 'closed':
+                    self.root.destroy()
+                    return
+        except queue.Empty:
+            pass
+        self.root.after(100, self._poll)
+
+    def _quit(self):
+        if self.busy:
+            if not messagebox.askyesno('CanoScan 8000F', 'A scan is running. Cancel and quit?'):
+                return
+            self.cancel_flag.set()
+        self.status.config(text='Closing: parking the carriage…')
+        self.jobs.put(('quit',))
+        self.root.after(15000, self.root.destroy)  # in ogni caso
+
+
+def main():
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+
+
+if __name__ == '__main__':
+    main()

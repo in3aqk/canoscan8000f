@@ -36,9 +36,9 @@ DISPATCH = 0x10029a7c  # theShlbDispatchTable: [0x30000, TV0, TV1, ...]
 INIT_ENTRY = 0x1001b430
 
 MEM_BASE, MEM_SIZE = 0x10000000, 0x00100000
-HEAP_BASE, HEAP_SIZE = 0x20000000, 0x10000000   # 256 MB per i buffer di scansione
-STACK_BASE, STACK_SIZE = 0x30000000, 0x00100000
-STUB_BASE, STUB_SIZE = 0x40000000, 0x00010000
+HEAP_BASE, HEAP_SIZE = 0x20000000, 0x30000000   # 768 MB per i buffer di scansione
+STACK_BASE, STACK_SIZE = 0x60000000, 0x00100000
+STUB_BASE, STUB_SIZE = 0x70000000, 0x00010000
 RET_MAGIC = STUB_BASE + 0xff00
 
 GL640_NAMES = {0x82: 'BULK_SETUP', 0x83: 'EPP_ADDR', 0x84: 'EPP_READ', 0x85: 'EPP_WRITE', 0x8a: 'GPIO',
@@ -82,6 +82,9 @@ class CanonEmu:
             pass
         self.heap_ptr = HEAP_BASE + 0x1000
         self.handles = {}
+        self.free_blocks = {}
+        self.block_size = {}
+        self.record_usb = True
         self.dirs = {1: ''}
         self.files = {}
         self.t0 = time.monotonic()
@@ -123,13 +126,23 @@ class CanonEmu:
 
     def alloc(self, size, clear=True):
         size = (max(size, 1) + 15) & ~15
-        p = self.heap_ptr
-        self.heap_ptr += size
-        if self.heap_ptr > HEAP_BASE + HEAP_SIZE:
-            raise MemoryError('heap emulato esaurito')
+        free = self.free_blocks.get(size)
+        if free:
+            p = free.pop()
+        else:
+            p = self.heap_ptr
+            self.heap_ptr += size
+            if self.heap_ptr > HEAP_BASE + HEAP_SIZE:
+                raise MemoryError('heap emulato esaurito')
+        self.block_size[p] = size
         if clear:
             self.uc.mem_write(p, b'\0' * size)
         return p
+
+    def free(self, p):
+        size = self.block_size.pop(p, None)
+        if size:
+            self.free_blocks.setdefault(size, []).append(p)
 
     # ---- ritorno da una funzione intercettata
     def _ret(self, value):
@@ -163,7 +176,8 @@ class CanonEmu:
     # ---- Carbon
     def c_TickCount(self, *a): return int((time.monotonic() - self.t0) * 60) + 1000
     def c_NewPtrClear(self, size, *a): return self.alloc(size)
-    def c_DisposePtr(self, *a): return 0
+    def c_DisposePtr(self, p, *a):
+        self.free(p); return 0
     def c_NewHandleClear(self, size, *a):
         p = self.alloc(size); h = self.alloc(4); self.w32(h, p); self.handles[p] = h; return h
     def c_TempNewHandle(self, size, err, *a):
@@ -173,7 +187,10 @@ class CanonEmu:
     def c_RecoverHandle(self, p, *a): return self.handles.get(p, 0)
     def c_HLockHi(self, *a): return 0
     def c_HUnlock(self, *a): return 0
-    def c_DisposeHandle(self, *a): return 0
+    def c_DisposeHandle(self, h, *a):
+        if h in self.block_size:
+            p = self.r32(h); self.handles.pop(p, None); self.free(p); self.free(h)
+        return 0
     def c_TempFreeMem(self, *a): return HEAP_BASE + HEAP_SIZE - self.heap_ptr
     def c_MaxBlock(self, *a): return HEAP_BASE + HEAP_SIZE - self.heap_ptr
     def c_BlockZero(self, p, n, *a):
@@ -279,20 +296,20 @@ class CanonEmu:
         n = self.r32(plen)
         data = self.backend.bulk_in(n)
         self.uc.mem_write(buf, bytes(data))
-        self.usb_log.append(('BULK_IN', n))
-        self.log('  bulk IN  %d byte' % n)
+        if self.record_usb: self.usb_log.append(('BULK_IN', n))
+        if self.trace_regs: self.log('  bulk IN  %d byte' % n)
         return 0
 
     def l_SendWrite(self, ctx, buf, n, *a):
         data = bytes(self.uc.mem_read(buf, n))
         self.backend.bulk_out(data)
-        self.usb_log.append(('BULK_OUT', data))
-        self.log('  bulk OUT %d byte: %s%s' % (n, data[:32].hex(), '...' if n > 32 else ''))
+        if self.record_usb: self.usb_log.append(('BULK_OUT', data))
+        if self.trace_regs: self.log('  bulk OUT %d byte: %s%s' % (n, data[:32].hex(), '...' if n > 32 else ''))
         return 0
 
     # decodifica a livello di registri (indirizzo EPP + dato)
     def _trace(self, d, wv, wi, data):
-        self.usb_log.append((d.strip(), wv, wi, data))
+        if self.record_usb: self.usb_log.append((d.strip(), wv, wi, data))
         if not self.trace_regs:
             return
         if wv == 0x83:

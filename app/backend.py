@@ -1,0 +1,163 @@
+"""Backend di scansione per il CanoScan 8000F.
+
+Per ora usa il driver Canon originale eseguito nell'emulatore PowerPC (re/emu/canon_emu.py);
+la stessa interfaccia verra' poi implementata dal driver nativo C++.
+
+Unita': le coordinate sul piano sono in 1/2400 di pollice, come nel driver Canon.
+"""
+import os
+import struct
+import sys
+import threading
+import time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 're', 'emu'))
+from canon_emu import CanonEmu, RealScanner, TOC  # noqa: E402
+
+UNITS = 2400                    # unita' per pollice
+BED_W, BED_H = 0x4fc0, 0x6da0   # area massima: 8.5" x 11.7"
+ERR_WARMING = 0xa4
+# finestrella di calibrazione nel coperchio (lampada a vista), parte centrale: x, y, w, h
+LAMP_REF_AREA = (8000, 2600, 4000, 300)
+
+API_OPEN, API_CLOSE, API_INIT = 0, 2, 3
+API_LAMP, API_SETPARAM, API_SHADING, API_START, API_READ, API_END = 7, 9, 11, 12, 13, 14
+
+ERRORS = {
+    0x6b: "film adapter not found",
+    0x96: "scanner busy",
+    0x97: "invalid scan parameters",
+    0x98: "out of memory",
+    0x9b: "USB communication error",
+    0xb0: "carriage locked or home sensor not reached",
+    0xfc: "calibration file missing",
+}
+
+
+class ScanError(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+class Scanner:
+    """Sessione con lo scanner. Tutti i metodi sono bloccanti: chiamarli da un thread di lavoro."""
+
+    def __init__(self, log=None):
+        self._log = log or (lambda s: None)
+        self.emu = None
+        self.source = None      # 'film' | 'flatbed'
+        self.lock = threading.Lock()
+
+    # ------------------------------------------------------------ base
+    def _err(self):
+        return self.emu.r32(self.emu.r32(TOC - 0x7f6c))
+
+    def _check(self, what, r):
+        if not r:
+            code = self._err()
+            raise ScanError('%s: %s (0x%x)' % (what, ERRORS.get(code, 'error'), code))
+
+    def connect(self, status=lambda s: None):
+        status('Opening scanner…')
+        emu = CanonEmu(RealScanner(), log=self._log, trace_regs=False)
+        emu.record_usb = False
+        self.emu = emu
+        emu.initialize()
+        self._check('open', emu.api(API_OPEN, 0x10000000))
+        status('Initializing (carriage and lamp)…')
+        self._check('initialize', emu.api(API_INIT, timeout_s=300))
+        self._param = emu.alloc(0x40)
+        self._lamp = emu.alloc(16)
+
+    @property
+    def connected(self):
+        return self.emu is not None
+
+    def close(self):
+        if self.emu:
+            try:
+                self.emu.api(API_CLOSE, timeout_s=60)
+            except Exception:
+                pass
+            self.emu = None
+
+    # ------------------------------------------------------------ lampada
+    def prepare_lamp(self, source, status=lambda s: None, cancel=lambda: False):
+        """Seleziona la sorgente e attende che la lampada sia stabile."""
+        emu = self.emu
+        emu.uc.mem_write(self._lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 0, 0, 0, 4,
+                                            0, 0, 0, 0]))
+        t0 = time.time()
+        while True:
+            if emu.api(API_LAMP, self._lamp, timeout_s=120):
+                break
+            code = self._err()
+            if code != ERR_WARMING:
+                raise ScanError('lamp: %s (0x%x)' % (ERRORS.get(code, 'error'), code))
+            if time.time() - t0 > 300:
+                raise ScanError('lamp: warm-up took too long')
+            status('Warming up %s lamp… %d s' % ('film' if source == 'film' else 'flatbed',
+                                                      time.time() - t0))
+            if cancel():
+                raise Cancelled()
+            time.sleep(1)
+        self.source = source
+
+    # ------------------------------------------------------------ scansione
+    def scan(self, area, dpi, source='film', status=lambda s: None, progress=lambda f: None,
+             cancel=lambda: False, bits=24, ydpi=None):
+        """Scansiona area=(x, y, w, h) in 1/2400" a dpi, bits 24 o 48.
+        Ritorna (larghezza, altezza, bytes RGB: 8 bit per canale, o 16 bit big-endian)."""
+        with self.lock:
+            if not self.connected:
+                self.connect(status)
+            self.prepare_lamp(source, status, cancel)
+            emu = self.emu
+            x, y, w, h = (int(round(v)) for v in area)
+            x, y = max(0, x), max(0, y)
+            w, h = min(w, BED_W - x), min(h, BED_H - y)
+            ydpi = ydpi or dpi
+            px, lines = w * dpi // UNITS, h * ydpi // UNITS
+            if px < 8 or lines < 1:
+                raise ScanError('area too small')
+            emu.uc.mem_write(self._param, struct.pack('>8H', dpi, ydpi, x, y, w, h, 0, 0) +
+                             bytes([4, 0, bits]) + bytes(0x24 - 19))
+            self._check('parameters', emu.api(API_SETPARAM, self._param))
+            status('Calibrating…')
+            self._check('calibration', emu.api(API_SHADING, 1 if source == 'film' else 0,
+                                                timeout_s=600))
+            status('Starting scan…')
+            self._check('start', emu.api(API_START, timeout_s=600))
+            bpl = px * (6 if bits == 48 else 3)
+            buf = emu.alloc(bpl)
+            out = bytearray()
+            try:
+                for i in range(lines):
+                    if cancel():
+                        raise Cancelled()
+                    if not emu.api(API_READ, 0, buf, bpl, timeout_s=120):
+                        raise ScanError('reading line %d: 0x%x' % (i, self._err()))
+                    out += emu.uc.mem_read(buf, bpl)
+                    if i % 16 == 0:
+                        progress(i / lines)
+                        status('Scanning %d×%d dpi: line %d of %d' % (dpi, ydpi, i, lines))
+            finally:
+                emu.api(API_END, timeout_s=120)
+                emu.free(buf)
+            progress(1.0)
+            return px, len(out) // bpl, bytes(out)
+
+    def measure_lamp(self, area=LAMP_REF_AREA, **kw):
+        """Misura la luce della lampada pellicole attraverso la finestrella di calibrazione.
+        Ritorna la mediana per canale (16 bit) e la frazione di pixel saturi."""
+        import numpy as np
+        w, h, data = self.scan(area, 300, 'film', bits=48, **kw)
+        a = np.frombuffer(data, dtype='>u2').reshape(h, w, 3)
+        med = [float(np.median(a[..., c])) for c in range(3)]
+        return med, float((a >= 65535).mean())
+
+    def preview(self, source='film', dpi=75, **kw):
+        return self.scan((0, 0, BED_W, BED_H), dpi, source, **kw)

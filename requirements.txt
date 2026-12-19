@@ -1,0 +1,5 @@
+unicorn
+pyusb
+pillow
+numpy
+tifffile
