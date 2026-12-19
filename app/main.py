@@ -241,9 +241,9 @@ class App:
         ttk.Button(row, text='…', width=3, command=self._choose_dir).pack(side='left')
         row = ttk.Frame(box)
         row.pack(fill='x', pady=(4, 0))
-        ttk.Label(row, text='Name').pack(side='left')
-        self.basename = tk.StringVar(value='scan')
-        ttk.Entry(row, textvariable=self.basename, width=14).pack(side='left', padx=4)
+        ttk.Label(row, text='Prefix').pack(side='left')
+        self.prefix = tk.StringVar(value='')
+        ttk.Entry(row, textvariable=self.prefix, width=14).pack(side='left', padx=4)
         self.ftype = tk.StringVar(value='TIFF 16 bit')
         ttk.Combobox(row, textvariable=self.ftype, values=list(FILE_TYPES), width=10,
                      state='readonly').pack(side='left')
@@ -446,7 +446,7 @@ class App:
 
     # ---------------------------------------------------------- sessione
     _SETTINGS = ('source', 'fmt', 'vertical', 'margin', 'dpi', 'rotation', 'mirror', 'neutral',
-                 'levels', 'outdir', 'basename', 'ftype', 'autodetect', 'film', 'dust')
+                 'levels', 'outdir', 'prefix', 'ftype', 'autodetect', 'film', 'dust')
 
     def _save_session(self):
         try:
@@ -506,7 +506,7 @@ class App:
                     rotation=self.rotation.get(), mirror=self.mirror.get(), levels=self.levels.get(),
                     neutral=self.neutral.get(), outdir=self.outdir.get(),
                     dust=self.dust.get() and self.source.get() == 'film',
-                    base=self.basename.get() or 'scan', ftype=self.ftype.get(),
+                    prefix=self.prefix.get(), ftype=self.ftype.get(),
                     film=self.film.get() if self.source.get() == 'film' else FILM_POSITIVE,
                     margin=self.margin.get())
         frames = [Frame(f.x, f.y, f.w, f.h) for f in self.frames]
@@ -684,7 +684,7 @@ class App:
                 a = a[:, ::-1]
             a16 = np.clip(a + 0.5, 0, 65535).astype(np.uint16)
             del a
-            path = self._next_path(o['outdir'], o['base'], FILE_TYPES[o['ftype']])
+            path = self._next_path(o['outdir'], o['prefix'], FILE_TYPES[o['ftype']])
             if o['ftype'] == 'TIFF 16 bit':
                 tifffile.imwrite(path, a16, photometric='rgb', resolution=(fdpi, fdpi),
                                  resolutionunit='INCH', software='canoscan8000f')
@@ -700,13 +700,15 @@ class App:
         self.events.put(('done', 'Done: %d file(s) in %s' % (len(saved), o['outdir'])))
 
     @staticmethod
-    def _next_path(d, base, ext):
-        i = 1
-        while True:
-            p = os.path.join(d, '%s_%03d%s' % (base, i, ext))
-            if not os.path.exists(p):
-                return p
+    def _next_path(d, prefix, ext):
+        """[prefix_]YYYYMMDD_HHMMSS.ext, with _2, _3… for files saved in the same second."""
+        prefix = ''.join('_' if ch in '/:\\' else ch for ch in prefix.strip())
+        stem = (prefix + '_' if prefix else '') + time.strftime('%Y%m%d_%H%M%S')
+        p, i = os.path.join(d, stem + ext), 2
+        while os.path.exists(p):
+            p = os.path.join(d, '%s_%d%s' % (stem, i, ext))
             i += 1
+        return p
 
     def _poll(self):
         try:
