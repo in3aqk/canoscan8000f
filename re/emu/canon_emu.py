@@ -353,11 +353,16 @@ class SimScanner:
 class RealScanner:
     """Scanner vero tramite pyusb."""
     def __init__(self):
-        import usb.core
-        self.dev = usb.core.find(idVendor=0x04a9, idProduct=0x220f)
+        import usb.core, usb.backend.libusb1, glob
+        libs = glob.glob('/opt/homebrew/lib/libusb-1.0*.dylib') + glob.glob('/usr/local/lib/libusb-1.0*.dylib')
+        be = usb.backend.libusb1.get_backend(find_library=lambda _: libs[0]) if libs else None
+        self.dev = usb.core.find(idVendor=0x04a9, idProduct=0x220f, backend=be)
         if self.dev is None:
             raise RuntimeError('CanoScan 8000F non trovato')
-        self.dev.set_configuration()
+        try:
+            self.dev.set_configuration()
+        except usb.core.USBError:
+            pass  # gia' configurato
         import usb.util
         usb.util.claim_interface(self.dev, 0)
     def control_out(self, rq, wv, wi, data):
