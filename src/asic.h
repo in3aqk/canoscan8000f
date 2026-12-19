@@ -88,8 +88,9 @@ public:
     void firstPixel(unsigned v) { word(0x10, 0x11, v); }
     void pixelCount(unsigned v) { word(0x12, 0x13, v); }
     void lineOffset(uint8_t v) { byte(0x14, v); }
-    void maxOffsetRam(unsigned v) { word(0x17, 0x18, v); }
-    void maxImageRam(unsigned v) { word(0x19, 0x1a, v); }
+    // Canon keeps only 4 bits of the high byte (bit 12 of a 0x1fff limit is lost)
+    void maxOffsetRam(unsigned v) { byte(0x17, v & 0xff); field(0x18, 0, 4, (v >> 8) & 0xf); }
+    void maxImageRam(unsigned v) { byte(0x19, v & 0xff); field(0x1a, 0, 5, (v >> 8) & 0xf); }
     unsigned linesInBuffer() { unsigned hi = read(0x1a); return hi << 8 | read(0x19); }
     unsigned linesInRam() { unsigned hi = read(0x18); return hi << 8 | read(0x17); }
     void moveSteps(unsigned v) { word(0x1b, 0x1c, v); }

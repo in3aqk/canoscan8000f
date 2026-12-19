@@ -9,8 +9,9 @@ extension). The native driver re-implements Canon's driver step by step and is v
 it: replaying sessions recorded from Canon's driver, every USB transfer, clock reading, pause and
 image byte is identical. The driver also scans with the film adapter's **infrared LED**, which
 the app uses to remove dust and scratches.
-Flatbed scanning still uses Canon's original PowerPC library in an emulator
-(`CS8000F_DRIVER=emu`).
+The flatbed is native too (lamp warm-up, reference mark search, calibration and scans,
+verified the same way, from a cold start as well); `CS8000F_DRIVER=emu` runs Canon's original
+PowerPC library in an emulator instead, for comparison.
 
 ## App
 
@@ -55,8 +56,6 @@ placed by hand (*Free area* or a fixed format, click to add, drag to move).
 few millimetres between them and away from the edges of the glass). Film and flatbed remember
 their own resolution and format: prints start at 600 dpi, which records everything a
 photographic print holds, with *Print 10×15 / 13×18 / 9×13* formats for placing them by hand.
-The flatbed still runs Canon's driver in the emulator, slower than the scanner: the carriage
-pauses and restarts now and then (small clicks), which is harmless.
 
 **Help → Editing the scans in Luminar Neo…** (or the *?* button next to *Film*) explains how to
 finish each film type in Luminar Neo, and how to invert the *raw* files there.
@@ -117,7 +116,7 @@ keep their own licences:
 | Dependency | Licence | Notes |
 |---|---|---|
 | [libusb](https://libusb.info) | LGPL-2.1-or-later | linked dynamically (Homebrew) |
-| [Unicorn](https://www.unicorn-engine.org) | engine GPL-2.0, Python binding BSD | optional: only the emulator (flatbed, analysis); a bundled app shipping Unicorn must follow GPL-2.0 for that bundle |
+| [Unicorn](https://www.unicorn-engine.org) | engine GPL-2.0, Python binding BSD | optional: only the emulator (analysis, comparison); a bundled app shipping Unicorn must follow GPL-2.0 for that bundle |
 | [PyUSB](https://github.com/pyusb/pyusb) | BSD-3-Clause | |
 | [NumPy](https://numpy.org) | BSD-3-Clause | |
 | [Pillow](https://python-pillow.org) | MIT-CMU | |

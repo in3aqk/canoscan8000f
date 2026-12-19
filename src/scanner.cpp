@@ -108,8 +108,9 @@ void Scanner::initialParameters() {
     a_.wpc(true);
 }
 
+// Book_LampOn
 void Scanner::flatbedLampOn() {
-    if (!a_.flatbedLampOn()) {
+    if (lampSelected_ && !a_.flatbedLampOn()) {
         flatbedWarm_ = false;
         writeWarmup();
     }

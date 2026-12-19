@@ -1,4 +1,5 @@
-// Light sources: film adapter lamp, warm-up and PWM adjustment (Canon API 7, film path).
+// Light sources: flatbed lamp, film adapter lamp and IR LED; warm-up and PWM adjustment
+// (Canon API 7).
 //
 // The warm-up runs as a state machine advanced by repeated lamp() calls (the caller polls
 // about once a second): each call does one step and reports whether the lamp is ready.
@@ -26,7 +27,6 @@ bool allAbove(const unsigned v[3], unsigned limit) { return v[0] > limit && v[1]
 
 // Canon API 7. Returns true when the light source is ready.
 bool Scanner::lamp(const LampRequest& req) {
-    if (!req.film) throw ScanError("flatbed lamp not supported yet", 0x97);
     if (scanEnded_) {
         // after a finished scan Canon lets the carriage get back home first
         delayMs(1000);
@@ -39,6 +39,14 @@ bool Scanner::lamp(const LampRequest& req) {
             delayMs(1000);
         }
         if (waited) delayMs(500);
+    }
+    if (!req.film) return flatbedLamp();
+    // Canon finds the preferences file of an earlier film session here and skips the first
+    // flatbed warm-up
+    flatbedFirstDone_ = true;
+    if (warming_ && !sourceIsFilm_) {
+        cancelWarmup();  // the flatbed lamp was still warming up
+        warming_ = false;
     }
     if (!filmAdapterPresent()) throw ScanError("film adapter not connected", kErrNoFilmAdapter);
     const bool first = !sourceIsFilm_;
@@ -60,6 +68,105 @@ bool Scanner::lamp(const LampRequest& req) {
     bool done = checkFilmLampWarmup();
     if (done) warming_ = false;
     return done;
+}
+
+// API 7 with the flatbed lamp
+bool Scanner::flatbedLamp() {
+    if (!flatbedFirstDone_) {
+        // first flatbed request of the session: two calls only report "warming"
+        if (!a_.flatbedLampOn()) flatbedLampOn();
+        if (justInitialized_ || firstCalls_ < 2) {
+            justInitialized_ = false;
+            ++firstCalls_;
+            return false;
+        }
+        warming_ = true;
+        if (!checkFlatbedLampWarmup()) return false;
+        flatbedFirstDone_ = true;
+        warming_ = false;
+        return true;
+    }
+    if (warming_ && sourceIsFilm_) {
+        cancelWarmup();  // the film lamp was still warming up
+        warming_ = false;
+    }
+    if (sourceIsFilm_) {
+        // switching from the film adapter: lamp on, report "warming" once
+        sourceIsFilm_ = false;
+        if (!a_.flatbedLampOn()) flatbedLampOn();
+        return false;
+    }
+    if (!a_.flatbedLampOn()) flatbedLampOn();
+    if (justInitialized_) {
+        justInitialized_ = false;
+        return false;
+    }
+    warming_ = true;
+    if (!checkFlatbedLampWarmup()) return false;
+    warming_ = false;
+    return true;
+}
+
+// si_check_Book_Lamp_warmup
+bool Scanner::checkFlatbedLampWarmup() {
+    if (flatbedCounter_ == 0) {
+        film_ = false;
+        readWarmup();
+        filmWarm_ = false;
+        writeWarmup();
+        a_.errorBlink(false);
+        bool fresh = false;
+        uint8_t wd = a_.watchdog();
+        if (wd == kWatchdogPowerOn || a_.watchdog() == kWatchdogAfterInit) {
+            // after a power cycle Canon clears the reference positions kept in the scanner
+            for (auto& v : ini_) v = 0;
+            writeIni();
+            fresh = true;
+        }
+        readWarmup();
+        bool on = a_.flatbedLampOn();
+        if (on && flatbedWarm_ && !fresh) {
+            if (!shadingDone_ && lineScanPending_) {
+                oneLineScanStart(0, 0x2968, true);
+                oneLineScanEnd();
+            }
+            lineScanPending_ = false;
+            shadingDone_ = true;
+            writeWarmup();
+            return true;
+        }
+        detectCarriageUnlock();
+    }
+    ++flatbedCounter_;
+    bool done = false;
+    try {
+        done = lampWarmupStep(false);
+    } catch (...) {
+        cancelWarmup();
+        throw;
+    }
+    if (done) {
+        a_.setWatchdog(kWatchdogNormal);
+        lineScanPending_ = false;
+        flatbedWarm_ = true;
+        flatbedCounter_ = 0;
+        writeWarmup();
+    }
+    return done;
+}
+
+// Lamp_check: brightest green of one line, lamp as it is (used around the black reference)
+unsigned Scanner::lampCheck() {
+    const bool half = halfRes_;
+    a_.scan(false);
+    oneLineScanStart(0, 0x2968, false);
+    a_.fbfx(3);
+    MinMax m = measureLine();
+    oneLineScanEnd();
+    a_.scan(false);
+    a_.fbfx(0);
+    halfRes_ = half;
+    return m.max[1];
 }
 
 bool Scanner::filmAdapterPresent() {
@@ -114,6 +221,103 @@ void Scanner::writeIni() {
         b[2 * i + 1] = uint8_t(v[i]);
     }
     a_.ramWrite(0x803dff, b, sizeof b);
+}
+
+void Scanner::saveRefPositions() {
+    if (refPositionsFile.empty()) return;
+    std::ofstream f(refPositionsFile, std::ios::binary | std::ios::trunc);
+    static const int slot[5] = {1, 2, 3, 0, 4};
+    uint8_t b[10];
+    for (int i = 0; i < 5; ++i) {
+        b[2 * i] = uint8_t(ini_[slot[i]] >> 8);
+        b[2 * i + 1] = uint8_t(ini_[slot[i]]);
+    }
+    f.write(reinterpret_cast<const char*>(b), sizeof b);
+}
+
+// detect_Bohol_mark: 200 grey lines of the left edge of the flatbed (230 pixels at 300 dpi)
+// find the reference mark under the glass; the carriage positions derived from it go into
+// the scanner's RAM and Canon's preferences file
+void Scanner::detectBohMark() {
+    readIni();
+    oneLineScanStart(0, 0, false);
+    buildShortGoHomeMotor();
+    a_.flag(0x01, 5, false);  // by pixel
+    a_.averaging(4);
+    a_.fbfx(0);
+    a_.colourMode(2);         // grey
+    a_.field(0x05, 6, 2, 1);  // green channel
+    a_.compression(1);
+    a_.moveSteps(200);
+    a_.firstPixel(0);
+    a_.scanMotorStep(1);
+    constexpr unsigned kPx = 0xe6, kLines = 200;
+    a_.pixelCount(kPx);
+    for (uint8_t r : {0x28, 0x29, 0x2a}) a_.afe(r, 0xb3);
+    a_.autoGoHome(true);
+    const bool planar = planar_;
+    const unsigned bits = segBits_, ch = segChannels_;
+    planar_ = true;
+    segBits_ = 8;
+    segChannels_ = 1;
+    setRamSegment(kPx, 0);
+    planar_ = planar;
+    segBits_ = bits;
+    segChannels_ = ch;
+    a_.scan(true);
+    a_.ramSelect();
+    std::vector<uint8_t> img(size_t(kPx) * kLines);
+    rd_ = Reader{};
+    rd_.buf.resize(0x10000);  // Canon's 64 KiB read block
+    rd_.bufPos = rd_.buf.size();
+    for (auto& v : img) v = nextByte();
+    rd_ = Reader{};
+    a_.scan(false);
+
+    auto px = [&](unsigned line, unsigned i) { return unsigned(img[size_t(line) * kPx + i]); };
+    unsigned peak = 0;
+    for (unsigned i = 0; i < kPx; ++i) peak = std::max(peak, px(0, i));
+    const long long third = (long long)peak / 3;
+    unsigned line = 0, sum = 0;
+    for (int k = 0; k < 4; ++k) {
+        ++line;
+        unsigned i = 0;
+        while (i < kPx && (long long)px(line, i) <= third) ++i;
+        sum += i;
+    }
+    const unsigned edge = sum >> 2;
+    bool fallback = edge < 2 || peak < 0x28;
+    if (!fallback) {
+        unsigned run = 0, k = 0;
+        const unsigned half = sum >> 3;
+        for (; k < 0xb8; ++k) {
+            ++line;
+            unsigned long long acc = 0;
+            for (unsigned i = (half - 1) & 0xffff; (i & 0xffff) < edge; ++i) acc += px(line, i & 0xffff);
+            if (third < (long long)(acc / half)) {
+                if (++run > 3) break;
+            } else {
+                run = 0;
+            }
+        }
+        if (k > 0xb7) fallback = true;
+    }
+    uint16_t x, y;
+    if (fallback) {
+        x = 0x128;
+        y = 0x9ea;
+    } else {
+        x = uint16_t(edge * 4 + 0x5e);
+        y = uint16_t(line * 8 + 0x874);
+    }
+    ini_[1] = 0;
+    ini_[2] = y;
+    ini_[4] = uint16_t(y + 0x1490);
+    ini_[0] = x;
+    ini_[3] = uint16_t(x + 0xd96);
+    writeIni();
+    buildGoHomeMotor();
+    saveRefPositions();
 }
 
 bool Scanner::loadRefPositions() {
@@ -200,10 +404,15 @@ bool Scanner::lampWarmupStep(bool cancel) {
         flatbedPwm_ = filmPwm_ = 800;
         lampSelected_ = false;
         waitCarriageAtHome();
-        filmLampOn();
-        a_.lampPwm(filmPwm_, 0);
+        if (film_) {
+            filmLampOn();
+            a_.lampPwm(filmPwm_, 0);
+        } else {
+            flatbedLampOn();
+            a_.lampPwm(0, flatbedPwm_);
+        }
         lampSelected_ = true;
-        moveToFilmShadingPosition();
+        if (film_) moveToFilmShadingPosition();
         oneLineScanStart(0, 0x2968, true);
         w.started = true;
         return false;
@@ -313,8 +522,13 @@ bool Scanner::lampWarmupStep(bool cancel) {
         a_.autoGoHome(true);
         waitCarriageAtHome();
         a_.preset(0x02, a_.shadow(0x02) & 0xfd);
+    } else {
+        // flatbed: Canon does not wait for home here; the mark search below starts at once
+        a_.autoGoHome(true);
+        detectBohMark();
     }
     w = Warmup{};
+    shadingDone_ = true;  // Canon [-0x1f88]
     a_.ledActive(false);
     return true;
 }

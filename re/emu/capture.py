@@ -14,7 +14,8 @@ Uscita in traces/<nome>/:
 
 Uso: capture.py nome --source film|flatbed scan1 [scan2 ...]
      ogni scan: dpi,ydpi,bits,x,y,w,h[,ag]   (coordinate in 1/2400"; ag = esposizione x per R,G,B 'r:g:b')
-     bits 24/48 colore, 8/16 grigi; 'ir' / 'rgb' al posto di uno scan cambia sorgente (LED IR / lampada)
+     bits 24/48 colore, 8/16 grigi; 'ir' / 'rgb' al posto di uno scan cambia sorgente (LED IR / lampada),
+     'film' / 'flatbed' passa all'adattatore pellicole o al piano
 """
 import argparse
 import json
@@ -155,11 +156,14 @@ lamp = e.alloc(16)
 ir_on = False
 
 
+source = args.source
+
+
 def set_lamp(ir):
     global ir_on
     ir_on = ir
-    e.uc.mem_write(lamp, bytes([0, 0, 0, 1 if args.source == 'film' else 0, 0, 1 if ir else 0, 0, 0, 4, 0, 0, 0, 0]))
-    emit(k='lamp', ir=ir)
+    e.uc.mem_write(lamp, bytes([0, 0, 0, 1 if source == 'film' else 0, 0, 1 if ir else 0, 0, 0, 4, 0, 0, 0, 0]))
+    emit(k='lamp', ir=ir, film=source == 'film')
     while True:
         r, err = api(7, lamp, timeout_s=120)
         if r:
@@ -177,6 +181,10 @@ for spec in args.scans:
     if spec in ('ir', 'rgb'):
         set_lamp(spec == 'ir')
         continue
+    if spec in ('film', 'flatbed'):
+        source = spec
+        set_lamp(False)
+        continue
     f = spec.split(',')
     dpi, ydpi, bits, x, y, w, h = (int(v) for v in f[:7])
     ag = [float(v) for v in f[7].split(':')] if len(f) > 7 else None
@@ -192,7 +200,7 @@ for spec in args.scans:
     emit(k='scan', spec=spec)
     api(9, param)
     emit(k='param', d=bytes(e.uc.mem_read(param, 0x24)).hex())
-    api(11, (2 if ir_on else 1) if args.source == 'film' else 0, timeout_s=600)
+    api(11, (2 if ir_on else 1) if source == 'film' else 0, timeout_s=600)
     api(12, timeout_s=600)
     px, lines = w * dpi // 2400, h * ydpi // 2400
     bpl = px * (6 if bits == 48 else 3 if bits == 24 else 2 if bits == 16 else 1)

@@ -116,12 +116,11 @@ class NativeDriver:
             raise ScanError('%s: %s (0x%x)' % (what, msg, code))
         return r
 
+    SOURCES = {'flatbed': 0, 'film': 1, 'ir': 2}   # CS_FLATBED, CS_FILM, CS_INFRARED
+
     def lamp(self, source, film_byte):
-        if source not in ('film', 'ir'):
-            raise ScanError('the native driver does not support the flatbed yet: '
-                            'choose "Film / slides (lid lamp)"')
-        ir = 1 if source == 'ir' else 0
-        return self._check('lamp', self._blocking(lambda: self.lib.cs_lamp(self.h, film_byte, ir))) == 1
+        src = self.SOURCES[source]
+        return self._check('lamp', self._blocking(lambda: self.lib.cs_lamp(self.h, src, film_byte))) == 1
 
     def set_scan(self, dpi, ydpi, x, y, w, h, bits, gains):
         e = 1 if gains else 0
@@ -131,8 +130,8 @@ class NativeDriver:
                                                        g.get(19, 4096), g.get(20, 4096)))
 
     def calibrate(self, source):
-        ir = 1 if source == 'ir' else 0
-        self._check('calibration', self._blocking(lambda: self.lib.cs_calibrate(self.h, ir)))
+        src = self.SOURCES[source]
+        self._check('calibration', self._blocking(lambda: self.lib.cs_calibrate(self.h, src)))
 
     def start(self):
         self._check('start', self._blocking(lambda: self.lib.cs_start(self.h)))
@@ -282,17 +281,15 @@ class Scanner:
 
     # ------------------------------------------------------------ base
     def connect(self, status=lambda s: None, source='film'):
-        """The native driver does the film adapter; the flatbed still needs Canon's library
-        in the emulator (or CS8000F_DRIVER=emu for everything)."""
+        """The native driver does film and flatbed; CS8000F_DRIVER=emu runs Canon's own
+        library in the emulator instead (for comparison)."""
         status('Opening and initializing scanner…')
-        if os.environ.get('CS8000F_DRIVER') == 'emu' or source == 'flatbed':
+        if os.environ.get('CS8000F_DRIVER') == 'emu':
             try:
                 self.drv = EmuDriver(self._log)
             except ImportError as e:
-                raise ScanError('Flatbed scanning is not in the native driver yet: it needs the '
-                                'emulator (Canon driver files and the unicorn package, see '
-                                'README), which is not available here (%s). For film choose '
-                                '"Film / slides (lid lamp)".' % e)
+                raise ScanError('The emulator needs Canon driver files and the unicorn package '
+                                '(see README): %s' % e)
         else:
             self.drv = NativeDriver(self._log)
 
@@ -335,10 +332,6 @@ class Scanner:
         """Una passata del carrello su area=(x, y, w, h). on_rows(first_line, data, nlines, bpl)
         riceve blocchi di righe. Ritorna (x, y, pixel per riga, righe) effettivi."""
         with self.lock:
-            if self.connected and (source == 'flatbed') != isinstance(self.drv, EmuDriver) \
-                    and os.environ.get('CS8000F_DRIVER') != 'emu':
-                self.close()  # switch between native (film) and emulator (flatbed)
-                self.source = None
             if not self.connected:
                 self.connect(status, source)
             drv = self.drv

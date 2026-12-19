@@ -33,6 +33,7 @@ public:
     int peekNextApi() const;                       // next API index in the trace (-1 at end)
     std::string scanSpec() const;                  // last "scan" marker seen
     bool lampIr() const { return lampIr_; }        // last "lamp" marker: IR LED selected
+    bool lampFilm() const { return lampFilm_; }    // last "lamp" marker: film adapter (or flatbed)
     long arg(size_t i) const;                      // argument i of the current call
 
     void controlOut(uint16_t code, uint16_t index, const uint8_t* data, uint16_t len) override;
@@ -55,7 +56,7 @@ private:
     long lastErr_ = 0;
     uint8_t sel_ = 0;
     std::string spec_;
-    bool lampIr_ = false;
+    bool lampIr_ = false, lampFilm_ = true;
     std::ifstream bin_;
     std::vector<std::string> recentFn_;
 };

@@ -17,10 +17,14 @@ int afeGainCode(double ratio) {
 }
 }  // namespace
 
-// si_GetOpticalResShading(source, resolution) for the film adapter at full resolution
-void Scanner::calibrate(bool infrared) {
-    const unsigned res = 2400;
+// API 11 + si_GetOpticalResShading(source, resolution)
+void Scanner::calibrate(int source) {
+    if (source < kFlatbed || source > kInfrared) throw ScanError("unknown light source", 0x97);
+    const bool infrared = source == kInfrared, flatbed = source == kFlatbed;
+    // the flatbed calibrates at the CCD resolution class of the scan set up
+    const unsigned res = !flatbed || setup_.xres == 2400 ? 2400 : setup_.xres == 1200 ? 1200 : 600;
     waitCarriageAtHome();
+    shadingDone_ = true;
     res2400_ = res == 2400;
     halfRes_ = false;
     if (res < 600)
@@ -31,7 +35,7 @@ void Scanner::calibrate(bool infrared) {
     }
     irLed_ = false;
     irPwmLater_ = false;
-    film_ = true;
+    film_ = !flatbed;
     if (infrared) {
         ledOn();
         irLed_ = true;
@@ -46,9 +50,14 @@ void Scanner::calibrate(bool infrared) {
     shadingData(false, black);
     std::vector<uint8_t> table = shadingTable(white, black);
     a_.ramWrite(0xffffff, table);
+    irLed_ = false;
+    if (flatbed) {
+        // the flatbed scans with this table as it is
+        flatbedCalibrated_ = true;
+        return;
+    }
     (infrared ? irWhiteRef_ : whiteRef_) = std::move(white);
     (infrared ? irBlackRef_ : blackRef_) = std::move(black);
-    irLed_ = false;
 
     skipHome_ = false;
     a_.autoGoHome(true);
@@ -92,6 +101,9 @@ void Scanner::shadingFlagsOff() {
 // get_shading_data: 20 lines of the white reference (lamp on) or black (lamp off),
 // averaged per pixel; out = R[n], G[n], B[n]
 void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
+    // flatbed black reference: the lamp is switched off for it; its level is noted first so
+    // that Canon can wait for it to come back
+    const unsigned lampLevel = !film_ && !white ? lampCheck() : 0;
     a_.flag(0x01, 5, false);  // by pixel
     planar_ = true;
     a_.ledActive(true);
@@ -130,9 +142,12 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
         readIni();
         if (irLed_) {
             ledOn();
-        } else {
+        } else if (film_) {
             filmLampOn();
             a_.lampPwm(filmPwm_, 0);
+        } else {
+            flatbedLampOn();
+            a_.lampPwm(0, flatbedPwm_);
         }
         afeGain();
         if (!halfRes_)
@@ -244,6 +259,10 @@ void Scanner::shadingData(bool white, std::vector<uint16_t>& out) {
             }
     }
     lightOn();
+    if (!film_ && !white) {
+        // up to 30 s for the flatbed lamp to get back to 80% of its level
+        for (int i = 0; i < 150 && lampCheck() < unsigned(0.8 * double(lampLevel)) ; ++i) delayMs(200);
+    }
 
     unsigned first = 0, count = kLines;
     if (white) {
@@ -431,7 +450,7 @@ void Scanner::afeGain() {
     a_.afe(0x2a, uint8_t(code[2]));
     a_.scan(false);
     a_.fbfx(0);
-    if (film_ && !skipHome_) {
+    if ((film_ && !skipHome_) || (noLockSensor_ && !film_)) {
         a_.moveSpeed(0x10);
         a_.autoGoHome(true);
         waitCarriageAtHome();

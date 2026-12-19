@@ -47,10 +47,10 @@ void Scanner::setParameters(const ScanParams& p) {
     s.packBytes = unsigned(s.pixels) * (s.bits == 16 ? 2 : 1);
 }
 
-// si_StartScan (film adapter)
+// si_StartScan
 void Scanner::startScan() {
     ScanSetup& s = setup_;
-    if (!s.film) throw ScanError("flatbed scanning not supported yet", 0x97);
+    if (!s.film && !flatbedCalibrated_) throw ScanError("calibrate before scanning", 0xfc);
     delayMs(500);  // Canon API 12 waits after a new SetParameter
     const unsigned xres = s.xres, yres = s.yres;
     unsigned lines = s.lines;
@@ -79,10 +79,14 @@ void Scanner::startScan() {
         loadRefPositions();  // get_ref_position
         writeIni();
     }
-    if ((ir ? irWhiteRef_ : whiteRef_).empty()) throw ScanError("calibrate before scanning", 0xfc);
-    std::vector<uint16_t> white = ir ? irWhiteRef_ : whiteRef_, black = ir ? irBlackRef_ : blackRef_;
-    white.resize(0x1f400 / 2, 0);
-    black.resize(0x1f400 / 2, 0);
+    if (film_ && (ir ? irWhiteRef_ : whiteRef_).empty()) throw ScanError("calibrate before scanning", 0xfc);
+    std::vector<uint16_t> white, black;
+    if (film_) {
+        white = ir ? irWhiteRef_ : whiteRef_;
+        black = ir ? irBlackRef_ : blackRef_;
+        white.resize(0x1f400 / 2, 0);
+        black.resize(0x1f400 / 2, 0);
+    }
     checkCarriageAtLock();
 
     halfRes_ = false;
@@ -91,27 +95,40 @@ void Scanner::startScan() {
         quarterRes_ = false;
     }
     scanActive_ = false;  // value left by the previous scan's end
-    if (!halfRes_) {
-        if (xres == 1200 || ir) scanShading(xres, white, black);
-    } else {
-        scanShading(600, white, black);
+    if (film_) {
+        // the flatbed scans with the table its calibration downloaded
+        if (!halfRes_) {
+            if (xres == 1200 || ir) scanShading(xres, white, black);
+        } else {
+            scanShading(600, white, black);
+        }
+        if (filmKind_ == 0 && !s.exposure)
+            for (unsigned i = 0; i < 0xf870; ++i) white[i] = black[i] < white[i] ? uint16_t(white[i] - black[i]) : 1;
     }
-    if (filmKind_ == 0 && !s.exposure)
-        for (unsigned i = 0; i < 0xf870; ++i) white[i] = black[i] < white[i] ? uint16_t(white[i] - black[i]) : 1;
 
     lampSelected_ = false;
     readIni();
     if (ir) {
         ledOn();
-    } else {
+    } else if (film_) {
         filmLampOn();
         a_.lampPwm(filmPwm_, 0);
+    } else {
+        flatbedLampOn();
+        a_.lampPwm(0, flatbedPwm_);
     }
     lampSelected_ = true;
     int pos = (int(ini_[1]) + int(int16_t(ini_[2]))) / 2;
     const int iniX = int(int16_t(ini_[0]));
     int firstPixel;
-    if (xres == 2400)
+    if (!film_) {
+        if (xres == 2400)
+            firstPixel = int(s.x) + iniX * 2 + 0x43;
+        else if (xres == 1200)
+            firstPixel = (int(s.x) / 2 + int(ini_[0])) / int(0x4b0 / xres);
+        else
+            firstPixel = (int(s.x) / 2 + int(ini_[0]) + 10) / int(0x4b0 / xres);
+    } else if (xres == 2400)
         firstPixel = int(s.x) + (iniX - 0x17) * 2 + 0x43;
     else if (xres == 1200)
         firstPixel = (int(s.x) / 2 + (int(ini_[0]) - 0x17)) / int(0x4b0 / xres);
@@ -121,7 +138,9 @@ void Scanner::startScan() {
 
     // exposure: master gain stretches the line time, the per-channel gains the dummy pixels
     float g, gr, gg, gb;
-    if (s.exposure) {
+    if (!film_) {
+        g = gr = gg = gb = 1.0f;
+    } else if (s.exposure) {
         g = float(s.expMaster) / 4096.0f;
         gr = float(s.expR) / 4096.0f;
         gg = float(s.expG) / 4096.0f;
@@ -177,12 +196,14 @@ void Scanner::startScan() {
     a_.dummyPixels((dumR >> 4) & 0xffff, (dumG >> 4) & 0xffff, (dumB >> 4) & 0xffff);
 
     scanActive_ = false;
-    if (filmKind_ != 0 && xres < 0x259 && !s.exposure) {
+    if (film_ && filmKind_ != 0 && xres < 0x259 && !s.exposure) {
         irLed_ = ir;
         afeOffset(600);
         irLed_ = false;
     }
-    if (ir) {
+    if (!film_) {
+        // flatbed: the AFE as calibrated
+    } else if (ir) {
         for (int c = 0; c < 3; ++c) a_.afe(uint8_t(0x20 + c), irAfeOffsets_[c]);
         for (int c = 0; c < 3; ++c) a_.afe(uint8_t(0x28 + c), irAfeGain_[c]);
     } else if (!s.exposure && filmKind_ == 0) {
@@ -198,7 +219,7 @@ void Scanner::startScan() {
         scanActive_ = true;
     }
     // Canon keeps the AFE gain ratios in its AG data; an exposure scan reuses them
-    if (!s.exposure && !ir)
+    if (film_ && !s.exposure && !ir)
         for (int c = 0; c < 3; ++c)
             agAfe_[c] = uint16_t(int16_t(4096.0f * (filmKind_ == 0 ? negRatio_[c] : afeRatio_[c])));
     if (scanActive_) {
@@ -233,6 +254,7 @@ void Scanner::startScan() {
     waitCarriageAtHome();
     motor_.doubleStep = false;
     a_.skipLine(0);
+    if (yres >= 300 && !film_ && !usb2_) a_.skipLine(1);
     buildGoHomeMotor();
     buildScanMotorTables(yres, unsigned(pos) & 0xffff);
     if (xres >= 2400) firstPixel = (int(int16_t(firstPixel)) >> 1) << 1;
@@ -268,7 +290,13 @@ void Scanner::startScan() {
     }
     a_.forwardSteps(step);
     a_.backwardSteps(step);
-    for (int i = 0; i < 3; ++i) a_.digitalGain(0x400);
+    if (film_) {
+        for (int i = 0; i < 3; ++i) a_.digitalGain(0x400);
+    } else {
+        a_.digitalGain(0x46e);
+        a_.digitalGain(0x469);
+        a_.digitalGain(0x447);
+    }
     if (s.mode == 1) {
         a_.colourMode(2);           // grey
         a_.field(0x05, 6, 2, 1);    // from the green channel
@@ -306,7 +334,9 @@ void Scanner::startScan() {
     // read-out state (Canon: AllocateScanBuffer, readline)
     rd_ = Reader{};
     rd_.lineBytes = s.packBytes * s.channels;
-    unsigned cap = std::min(0x100000u, s.packBytes * (unsigned(s.lines) >> 3));
+    // buffer limit: SetParameter's 1 MiB, raised by SetRefFreeMemory to a third of the free
+    // memory, at most 2 MiB (always 2 MiB on a machine of this century)
+    unsigned cap = std::min(0x200000u, s.packBytes * (unsigned(s.lines) >> 3));
     rd_.groupBytes = rd_.lineBytes * (cap / rd_.lineBytes);
     if (rd_.groupBytes == 0) throw ScanError("scan too short", 0x98);
     rd_.remaining = size_t(rd_.lineBytes) * s.lines;

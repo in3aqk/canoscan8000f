@@ -36,12 +36,15 @@ public:
     };
     bool lamp(const LampRequest& req);
 
-    // Calibration (Canon API 11, film adapter, full resolution): AFE gain/offset, white and
-    // black references, shading table downloaded to the scanner. With infrared, the references
-    // of the IR LED (kept apart from the lamp's; select the LED with lamp() first)
-    void calibrate(bool infrared = false);
+    // Calibration (Canon API 11): AFE gain/offset, white and black references, shading table
+    // downloaded to the scanner. Sources as Canon's: 0 flatbed (at the resolution class of the
+    // scan set up with setParameters: 600, 1200 or 2400), 1 film adapter, 2 the adapter's
+    // infrared LED (references kept apart from the lamp's; select the LED with lamp() first).
+    // Film and IR calibrate at full resolution.
+    enum Source { kFlatbed = 0, kFilm = 1, kInfrared = 2 };
+    void calibrate(int source);
 
-    // Scan of an area of the film adapter. Coordinates and sizes in 1/2400 inch; resolutions
+    // Scan of an area of the flatbed or of the film adapter. Coordinates and sizes in 1/2400 inch; resolutions
     // 75..2400 dpi. With exposure set, the gains are 4096 = 1.0 (master stretches the line time).
     struct ScanParams {
         unsigned xres = 2400, yres = 2400;
@@ -89,8 +92,11 @@ private:
     bool filmAdapterPresent();
     void filmLampOn();
     void ledOn();
-    void lightOn() { irLed_ ? ledOn() : filmLampOn(); }
+    void lightOn() { irLed_ ? ledOn() : film_ ? filmLampOn() : flatbedLampOn(); }
     bool checkFilmLampWarmup();
+    bool checkFlatbedLampWarmup();
+    bool flatbedLamp();
+    unsigned lampCheck();
     bool lampWarmupStep(bool cancel);
     void lampPwmAdjust();
     void cancelWarmup();
@@ -125,6 +131,8 @@ private:
     void getOneLine(std::vector<uint16_t> (&ch)[3]);
     void readLine(std::vector<uint16_t> (&out)[3]);
     void detectCarriageUnlock();
+    void detectBohMark();          // detect_Bohol_mark: flatbed reference positions
+    void saveRefPositions();
     void delayMs(unsigned ms) { a_.transport().sleepMs(ms); }
     uint32_t ticks() { return a_.transport().ticks(); }
     static constexpr double kTickMs = 16.66;
@@ -196,6 +204,13 @@ private:
     uint16_t ini_[5] = {};      // [0] ? [1] film shading offset [2] home to lock [3] ? [4] film base
     // lamp state machine (Canon API 7 / lamp_warmup_procedure)
     bool sourceIsFilm_ = false;      // current source selected by API 7
+    // flatbed lamp (API 7): the first warm-up of a session goes through its own steps
+    bool flatbedFirstDone_ = false;  // Canon 0x7f40 flag: initial flatbed warm-up done
+    unsigned firstCalls_ = 0;        // calls of that first warm-up (two report "warming")
+    unsigned flatbedCounter_ = 0;    // Canon 0x1001c86e: steps of the flatbed warm-up
+    bool shadingDone_ = false;       // a calibration ran (Canon flag set by GetOpticalResShading)
+    bool lineScanPending_ = true;    // Canon 0x1001f920: one-line scan due before the first use
+    bool flatbedCalibrated_ = false;
     bool scanEnded_ = false;         // a scan ran to its end (Canon 0x10048cfc, set by EndScan)
     bool justInitialized_ = true;    // first lamp call after initialisation only reports warming
     bool warming_ = false;
