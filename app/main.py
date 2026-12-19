@@ -124,6 +124,52 @@ class Frame:
         return '%.1f×%.1f mm @ %.1f, %.1f' % (self.w / MM, self.h / MM, self.x / MM, self.y / MM)
 
 
+LUMINAR_HELP = [
+    ('h1', 'Editing the scans in Luminar'),
+    ('p', 'Tool names change a little between Luminar versions (Neo, AI, 4): look for Curves, '
+          'White Balance, Contrast, Saturation and Black & White in the Develop / Essentials '
+          'tools. Edit one frame, then copy its adjustments to the rest of the roll '
+          '(Copy/Paste or Sync Adjustments): the app uses the same inversion for every frame '
+          'of a batch, so the settings carry over.'),
+    ('h2', 'Positive (slides)'),
+    ('p', 'Nothing to invert. Correct white balance, contrast and saturation as with any photo.'),
+    ('h2', 'Colour negative (finished)  /  B&W negative (finished)'),
+    ('p', 'Already a positive with normal contrast. Only the usual touches:'),
+    ('li', 'White balance: pick a white or neutral grey with the eyedropper (indoor shots '
+           'may keep a slight purple cast).'),
+    ('li', 'Exposure, contrast, saturation to taste.'),
+    ('h2', 'Colour negative  /  B&W negative'),
+    ('p', 'Already inverted, but deliberately flat (log-encoded): the whole tonal range is '
+          'kept for you to shape.'),
+    ('li', 'Curves: drag the black point and the white point in to where the histogram starts '
+           'and ends.'),
+    ('li', 'Add a gentle S curve (or raise Contrast): this makes the biggest difference.'),
+    ('li', 'Colour: set white balance on a neutral grey, then raise saturation a little. '
+           'Enhance AI / automatic tools usually work well on these files.'),
+    ('h2', 'Colour negative (raw)'),
+    ('p', 'The exposed negative, not inverted. To invert it in Luminar:'),
+    ('li', 'Curves, RGB curve: drag the bottom-left point to the top-left and the top-right '
+           'point to the bottom-right. The picture turns positive with a blue-cyan cast '
+           '(the orange mask, inverted).'),
+    ('li', 'In the Red, Green and Blue curves move each channel\'s two end points to the edges '
+           'of that channel\'s histogram: the cast goes away.'),
+    ('li', 'The result is flat: add contrast with an S curve, then white balance and '
+           'saturation.'),
+    ('p', 'This is slower and colour is harder to get right than choosing Colour negative or '
+          'Colour negative (finished) in the app.'),
+    ('h2', 'B&W negative (raw)'),
+    ('p', 'The negative in greyscale, not inverted. To invert it in Luminar:'),
+    ('li', 'Curves, RGB curve: drag the bottom-left point to the top-left and the top-right '
+           'point to the bottom-right.'),
+    ('li', 'Move the two end points in to the edges of the histogram, then add an S curve for '
+           'contrast.'),
+    ('h2', 'Tips'),
+    ('li', 'Frames scanned upside down: rotate them in the app (Rotation) or in Luminar.'),
+    ('li', 'Black-and-white files are single-channel greyscale TIFF; Luminar edits them as '
+           'usual, colour tools simply have no effect.'),
+]
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -161,6 +207,12 @@ class App:
         root.bind('<BackSpace>', lambda e: self._delete_frame())
         root.bind('<Delete>', lambda e: self._delete_frame())
 
+        menubar = tk.Menu(root)
+        helpmenu = tk.Menu(menubar, name='help', tearoff=0)
+        helpmenu.add_command(label='Editing the scans in Luminar…', command=self._luminar_help)
+        menubar.add_cascade(label='Help', menu=helpmenu)
+        root.config(menu=menubar)
+
         side = ttk.Frame(main, padding=(10, 0, 0, 0), width=300)
         side.pack(side='right', fill='y')
 
@@ -177,6 +229,7 @@ class App:
         self.film = tk.StringVar(value=FILM_POSITIVE)
         ttk.Combobox(row, textvariable=self.film, values=FILM_TYPES, width=20,
                      state='readonly').pack(side='left', padx=4, fill='x', expand=True)
+        ttk.Button(row, text='?', width=2, command=self._luminar_help).pack(side='left')
         self.film.trace_add('write', lambda *a: self._update_display())
         self.btn_preview = ttk.Button(box, text='Preview', command=self._preview)
         self.btn_preview.pack(fill='x', pady=(6, 0))
@@ -266,6 +319,36 @@ class App:
 
         for v in (self.dpi, self.fmt, self.ftype):
             v.trace_add('write', lambda *a: self._update_estimate())
+
+    def _luminar_help(self):
+        """How to finish (or invert) each film type in Luminar."""
+        win = getattr(self, '_help_win', None)
+        if win is not None and win.winfo_exists():
+            win.lift()
+            return
+        win = self._help_win = tk.Toplevel(self.root)
+        win.title('Editing the scans in Luminar')
+        win.geometry('620x640')
+        frame = ttk.Frame(win, padding=8)
+        frame.pack(fill='both', expand=True)
+        bar = ttk.Scrollbar(frame, orient='vertical')
+        text = tk.Text(frame, wrap='word', padx=10, pady=8, relief='flat', yscrollcommand=bar.set,
+                       font=('Helvetica', 13), spacing1=2, spacing3=4)
+        bar.config(command=text.yview)
+        bar.pack(side='right', fill='y')
+        text.pack(side='left', fill='both', expand=True)
+        text.tag_config('h1', font=('Helvetica', 18, 'bold'), spacing3=8)
+        text.tag_config('h2', font=('Helvetica', 14, 'bold'), spacing1=12)
+        text.tag_config('li', lmargin1=12, lmargin2=28)
+        film, pos = self.film.get(), None
+        for kind, line in LUMINAR_HELP:
+            if kind == 'h2' and film in [t.strip() for t in line.split('/')]:
+                pos = text.index('end-1c')  # section of the film type now selected
+            text.insert('end', ('\u2022  ' if kind == 'li' else '') + line + '\n', kind)
+        if pos:
+            text.yview(pos)
+        text.config(state='disabled')
+        ttk.Button(win, text='Close', command=win.destroy).pack(pady=(0, 8))
 
     def _dust_warning(self):
         if self.dust.get():
