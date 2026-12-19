@@ -17,6 +17,7 @@ from PIL import Image, ImageFilter, ImageTk
 
 from backend import BED_H, BED_W, UNITS, Cancelled, Scanner, ScanError
 from detect import detect_frames
+import dust
 
 STATE_DIR = os.path.expanduser('~/Library/Application Support/CanoScan8000F')
 SESSION_FILE = os.path.join(STATE_DIR, 'session.json')
@@ -223,6 +224,9 @@ class App:
         self.levels = tk.BooleanVar(value=False)
         ttk.Checkbutton(box, text='Auto levels (off for post-processing)',
                         variable=self.levels).pack(anchor='w')
+        self.dust = tk.BooleanVar(value=False)
+        ttk.Checkbutton(box, text='Remove dust (infrared pass; colour film only)',
+                        variable=self.dust).pack(anchor='w')
         self.est = ttk.Label(box, text='', foreground='#666')
         self.est.pack(anchor='w')
 
@@ -429,7 +433,7 @@ class App:
 
     # ---------------------------------------------------------- sessione
     _SETTINGS = ('source', 'fmt', 'vertical', 'margin', 'dpi', 'rotation', 'mirror', 'neutral',
-                 'levels', 'outdir', 'basename', 'ftype', 'autodetect', 'film')
+                 'levels', 'outdir', 'basename', 'ftype', 'autodetect', 'film', 'dust')
 
     def _save_session(self):
         try:
@@ -488,6 +492,7 @@ class App:
         opts = dict(res=RESOLUTIONS[self.dpi.get()], source=self.source.get(),
                     rotation=self.rotation.get(), mirror=self.mirror.get(), levels=self.levels.get(),
                     neutral=self.neutral.get(), outdir=self.outdir.get(),
+                    dust=self.dust.get() and self.source.get() == 'film',
                     base=self.basename.get() or 'scan', ftype=self.ftype.get(),
                     film=self.film.get() if self.source.get() == 'film' else FILM_POSITIVE,
                     margin=self.margin.get())
@@ -618,6 +623,12 @@ class App:
                                                 progress=progress, cancel=cancel, bits=48, ydpi=ydpi)
         finally:
             self.scanner.gain_patch = {}
+        ir_results = None
+        if o['dust']:
+            # second pass with the infrared LED over the same areas: the dust map
+            ir_results = self.scanner.scan_regions(
+                regions, xdpi, 'ir', status=lambda s: status('Infrared: ' + s),
+                progress=progress, cancel=cancel, bits=16, ydpi=ydpi)
         neg_levels = None
         if o['film'] == FILM_NEGATIVE:
             status('Measuring film base…')
@@ -628,6 +639,15 @@ class App:
         for n, (w, h, data) in enumerate(results, 1):
             status('[%d/%d] Processing and saving…' % (n, len(results)))
             a = np.frombuffer(data, dtype='>u2').reshape(h, w, 3).astype(np.float32)
+            if ir_results:
+                iw, ih, idata = ir_results[n - 1]
+                ir = np.frombuffer(idata, dtype='>u2').reshape(ih, iw)
+                a, mask, (dx, dy) = dust.remove_dust(a, ir, xdpi)
+                h, w = a.shape[:2]
+                ir_results[n - 1] = None
+                self.events.put(('status', '[%d/%d] Dust: %.3f%% of the frame retouched '
+                                           '(IR offset %d,%d px)' % (n, len(results),
+                                                                     100 * mask.mean(), dx, dy)))
             if gains:
                 a *= np.array(gains, dtype=np.float32)
             if neg_levels is not None:

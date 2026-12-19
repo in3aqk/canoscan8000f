@@ -7,8 +7,8 @@ Status: **working** – film/slide scanning up to 2400 dpi optical, 48-bit (16 b
 neutral TIFF output, through a tkinter app, on a **native C++ driver** (libusb, no kernel
 extension). The native driver re-implements Canon's driver step by step and is verified against
 it: replaying sessions recorded from Canon's driver, every USB transfer, clock reading, pause and
-image byte is identical. The driver also scans with the film adapter's **infrared LED**
-(16-bit grey, the raw material for dust and scratch maps; the app does not use it yet).
+image byte is identical. The driver also scans with the film adapter's **infrared LED**, which
+the app uses to remove dust and scratches.
 Flatbed scanning still uses Canon's original PowerPC library in an emulator
 (`CS8000F_DRIVER=emu`).
 
@@ -42,6 +42,13 @@ whole batch, so every frame of a roll gets the same conversion. The result is a 
 log-encoded positive without the orange mask, meant for post-processing. *Colour negative (raw)*
 saves the exposed negative without inversion, for your own conversion tools.
 
+**Dust removal** (*Remove dust*): after the colour pass the carriage makes a second pass with
+the film adapter's infrared LED. Colour film dyes are almost transparent to infrared, dust and
+scratches are not, so the IR scan is a map of the defects; they are filled in from the
+surrounding pixels before the file is saved (the share of retouched pixels is shown in the
+status line). It does not work with black-and-white silver film or Kodachrome, whose image
+blocks infrared too. The IR pass takes about as long as the colour pass.
+
 ## How it works
 
 The scanner is a Genesys Logic **GL640** USB-to-EPP bridge in front of Canon's scanner ASIC,
@@ -50,7 +57,7 @@ Mac OS X driver (ScanGear CS 8.1.2, PowerPC) – see [re/PROTOCOL.md](re/PROTOCO
 
 | Path | What |
 |---|---|
-| `app/` | tkinter app (`main.py`) and scan backend (`backend.py`) |
+| `app/` | tkinter app (`main.py`), scan backend (`backend.py`), infrared dust removal (`dust.py`) |
 | `src/gl640.*` | C++ USB transport (libusb): vendor requests, register read/write, bulk transfers |
 | `src/asic.*` | scanner chip registers (shadowed, named fields) and RAM transfers |
 | `src/scanner.*`, `lamp.cpp`, `shading.cpp`, `motor.cpp`, `scan.cpp` | native driver: initialisation, lamp warm-up, AFE/shading calibration, motor tables, scan start and read-out |
