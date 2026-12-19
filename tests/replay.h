@@ -1,8 +1,9 @@
 // Replays a session recorded from Canon's driver (re/emu/capture.py) as a Transport:
 // reads return the recorded answers, writes must match the recorded ones byte for byte.
+// The test drives the native driver through the same sequence of API calls; each call must
+// consume exactly the USB traffic and clock readings Canon's driver produced for it.
 #pragma once
 #include <cstdint>
-#include <deque>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -14,23 +15,31 @@ namespace cs8000f {
 
 struct Event {
     std::string k, f, d;
-    long r = -1, v = -1, wv = -1, wi = -1, n = -1, off = -1;
+    long r = -1, v = -1, wv = -1, wi = -1, n = -1, off = -1, err = -1;
 };
 
 class ReplayTransport : public Transport {
 public:
-    // dir: trace directory; api: public API index; occurrence: 0 = first call of that API
-    ReplayTransport(const std::string& dir, int api, int occurrence = 0);
+    explicit ReplayTransport(const std::string& dir);
+
+    // move to the next recorded call of API `api` (calls of other APIs in between are an error
+    // unless skipOthers); returns false at the end of the session
+    bool beginCall(int api, bool skipOthers = false);
+    // checks that the call consumed all its traffic; returns Canon's result code (r)
+    // and stores Canon's error code in lastErr()
+    long endCall();
+    long lastErr() const { return lastErr_; }
+    int peekNextApi() const;                       // next API index in the trace (-1 at end)
+    std::string scanSpec() const;                  // last "scan" marker seen
 
     void controlOut(uint16_t code, uint16_t index, const uint8_t* data, uint16_t len) override;
     void controlIn(uint16_t code, uint16_t index, uint8_t* data, uint16_t len) override;
     void bulkOut(const uint8_t* data, size_t len) override;
     void bulkIn(uint8_t* data, size_t len) override;
-    void sleepMs(unsigned ms) override { now_ += ms; }
-    double nowMs() override { return now_ += 1.0; }
+    void sleepMs(unsigned ms) override;  // must match Canon's pauses
+    uint32_t ticks() override;   // the recorded TickCount values, in order
 
     size_t matched() const { return matched_; }
-    size_t remaining() const;   // USB events not consumed
     std::string context() const;
 
 private:
@@ -38,9 +47,11 @@ private:
     [[noreturn]] void mismatch(const std::string& msg) const;
 
     std::vector<Event> ev_;
-    size_t pos_ = 0, matched_ = 0;
+    size_t pos_ = 0, matched_ = 0, tickPos_ = 0, callEnd_ = 0;
+    int callApi_ = -1;
+    long lastErr_ = 0;
     uint8_t sel_ = 0;
-    double now_ = 0;
+    std::string spec_;
     std::ifstream bin_;
     std::vector<std::string> recentFn_;
 };

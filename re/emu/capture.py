@@ -73,7 +73,7 @@ class Rec(RealScanner):
 
 
 # funzioni chiamate per ogni pixel/byte: non tracciate (lentissimo e inutile)
-HOT = ('getbyte', 'getrow', 'avmemcpy', 'incmac', 'decmac', 'get_flag', 'set_flag', 'get_value',
+HOT = ('DelayTime', 'delay_mini_second', 'getbyte', 'getrow', 'avmemcpy', 'incmac', 'decmac', 'get_flag', 'set_flag', 'get_value',
        'set_value', 'FUN_', '.glue', 'kNewPtr', 'kDisposePtr', 'Lineart_calculate')
 e = CanonEmu(Rec(), log=lambda s: None, trace_regs=False)
 e.record_usb = False
@@ -91,6 +91,31 @@ for line in open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 
         e.func_names[a] = nm
         e.uc.hook_add(__import__('unicorn').UC_HOOK_CODE,
                       lambda uc, addr, size, _: emit(k='fn', f=e.func_names[addr]), begin=a, end=a)
+
+
+# attese della libreria (cicli attivi su TickCount): sostituite da un'attesa vera + evento
+from unicorn import UC_HOOK_CODE as _HC
+
+
+def _make_sleep(name):
+    def hook(uc, addr, size, _):
+        ms = e.reg(3)
+        emit(k='sleep', f=name, ms=ms)
+        time.sleep(ms / 1000.0)
+        e._ret(0)
+    return hook
+
+
+e.uc.hook_add(_HC, _make_sleep('DelayTime'), begin=0x10004f20, end=0x10004f20)
+e.uc.hook_add(_HC, _make_sleep('delay_mini_second'), begin=0x1000a120, end=0x1000a120)
+
+# orologio: ogni lettura di TickCount della libreria viene registrata (serve al replay)
+_tick = e.c_TickCount
+def _tick_rec(*a):
+    v = _tick(*a)
+    emit(k='t', v=v)
+    return v
+e.c_TickCount = _tick_rec
 
 
 def api(n, *a, **kw):

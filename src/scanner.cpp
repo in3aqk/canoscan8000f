@@ -15,6 +15,9 @@ Scanner::Scanner(Asic& asic, const CanonData& data) : a_(asic), d_(data) {
     // Canon starts from a table of register values; the shadow copy must match it so that
     // the first field updates produce the same bytes.
     for (unsigned r = 0; r < 256; ++r) a_.preset(uint8_t(r), d_.u8(kRegisterDefaults + r));
+    lampSelected_ = d_.u32(0x1001f930) != 0;
+    flatbedPwm_ = d_.u16(0x1001f934);
+    filmPwm_ = d_.u16(0x1001f936);
 }
 
 void Scanner::fail(const std::string& what, int code) {
@@ -175,11 +178,13 @@ void Scanner::detectCarriageUnlock() {
     a_.motorTest(true);
     delayMs(1000);
     a_.motorTest(false);
-    Transport& t = a_.transport();
-    double t0 = t.nowMs();
-    while (!a_.atHome() && t.nowMs() - t0 <= 2000) {
+    // (timing arithmetic as in Canon's driver: ms = 16.66 * ticks)
+    uint32_t t0 = msOf(ticks());
+    for (;;) {
+        if (a_.atHome()) break;
+        if (kTickMs * ticks() - t0 > 2000) break;
     }
-    if (t.nowMs() - t0 < 500)
+    if (kTickMs * ticks() - t0 < 500)
         fail("carriage locked: slide the lock switch under the scanner to unlock", kErrCarriage);
     buildGoHomeMotor();
     a_.limitStep(0xff);

@@ -72,9 +72,9 @@ void UsbTransport::sleepMs(unsigned ms) {
     std::this_thread::sleep_for(std::chrono::milliseconds(ms));
 }
 
-double UsbTransport::nowMs() {
+uint32_t UsbTransport::ticks() {
     using namespace std::chrono;
-    return duration<double, std::milli>(steady_clock::now().time_since_epoch()).count();
+    return uint32_t(duration<double>(steady_clock::now().time_since_epoch()).count() * 60.0);
 }
 
 // ------------------------------------------------------------------ Gl640

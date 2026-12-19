@@ -39,27 +39,16 @@ bool isUsb(const std::string& k) {
 
 }  // namespace
 
-ReplayTransport::ReplayTransport(const std::string& dir, int api, int occurrence)
-    : bin_(dir + "/bulk_in.bin", std::ios::binary) {
+ReplayTransport::ReplayTransport(const std::string& dir) : bin_(dir + "/bulk_in.bin", std::ios::binary) {
     std::ifstream f(dir + "/events.jsonl");
     if (!f) throw std::runtime_error("cannot open " + dir + "/events.jsonl");
     std::string line;
-    int seen = -1;
-    bool in = false;
     while (std::getline(f, line)) {
         std::string k = str(line, "k");
-        if (k == "api" && num(line, "n") == api) {
-            if (++seen == occurrence) {
-                in = true;
-                continue;
-            }
-        }
-        if (!in) continue;
-        if (k == "ret" && num(line, "n") == api) break;
-        if (!isUsb(k) && k != "fn") continue;
+        if (!isUsb(k) && k != "fn" && k != "t" && k != "api" && k != "ret" && k != "scan" && k != "sleep") continue;
         Event e;
         e.k = k;
-        e.f = str(line, "f");
+        e.f = k == "scan" ? str(line, "spec") : str(line, "f");
         e.d = str(line, "d");
         e.r = num(line, "r");
         e.v = num(line, "v");
@@ -67,30 +56,93 @@ ReplayTransport::ReplayTransport(const std::string& dir, int api, int occurrence
         e.wi = num(line, "wi");
         e.n = num(line, "n");
         e.off = num(line, "off");
+        e.err = num(line, "err");
+        if (k == "sleep") e.v = num(line, "ms");
         ev_.push_back(e);
     }
-    if (!in) throw std::runtime_error("API call not found in trace");
+}
+
+int ReplayTransport::peekNextApi() const {
+    for (size_t i = pos_; i < ev_.size(); ++i)
+        if (ev_[i].k == "api") return int(ev_[i].n);
+    return -1;
+}
+
+std::string ReplayTransport::scanSpec() const { return spec_; }
+
+bool ReplayTransport::beginCall(int api, bool skipOthers) {
+    for (;;) {
+        while (pos_ < ev_.size() && ev_[pos_].k != "api") {
+            if (isUsb(ev_[pos_].k)) mismatch("USB traffic outside an API call");
+            if (ev_[pos_].k == "scan") spec_ = ev_[pos_].f;
+            ++pos_;
+        }
+        if (pos_ >= ev_.size()) return false;
+        if (ev_[pos_].n == api) break;
+        if (!skipOthers)
+            mismatch("expected a call of API " + std::to_string(api) + ", trace has API " +
+                     std::to_string(ev_[pos_].n));
+        // skip the whole other call (it must not have USB traffic we care about)
+        while (pos_ < ev_.size() && !(ev_[pos_].k == "ret")) ++pos_;
+        ++pos_;
+    }
+    callApi_ = api;
+    ++pos_;
+    tickPos_ = pos_;
+    callEnd_ = pos_;
+    while (callEnd_ < ev_.size() && !(ev_[callEnd_].k == "ret" && ev_[callEnd_].n == api)) ++callEnd_;
+    return true;
+}
+
+long ReplayTransport::endCall() {
+    while (pos_ < callEnd_ && !isUsb(ev_[pos_].k)) {
+        if (ev_[pos_].k == "sleep") mismatch("driver finished the call, Canon still paused " + std::to_string(ev_[pos_].v) + " ms");
+        ++pos_;
+    }
+    if (pos_ < callEnd_) mismatch("driver finished the call, Canon did more USB traffic");
+    for (size_t i = tickPos_; i < callEnd_; ++i)
+        if (ev_[i].k == "t") mismatch("driver finished the call, Canon read the clock more times");
+    if (callEnd_ >= ev_.size()) mismatch("call has no recorded return");
+    lastErr_ = ev_[callEnd_].err;
+    pos_ = callEnd_ + 1;
+    return ev_[callEnd_].r;
+}
+
+void ReplayTransport::sleepMs(unsigned ms) {
+    // Canon's pauses (DelayTime / delay_mini_second) must come at the same point and last as long
+    size_t p = pos_;
+    while (p < callEnd_ && !isUsb(ev_[p].k) && ev_[p].k != "sleep") ++p;
+    if (p >= callEnd_ || ev_[p].k != "sleep")
+        mismatch("driver pauses " + std::to_string(ms) + " ms, Canon did not pause here");
+    if (ev_[p].v != long(ms))
+        mismatch("driver pauses " + std::to_string(ms) + " ms, Canon paused " + std::to_string(ev_[p].v) + " ms");
+    ev_[p].k = "slept";
 }
 
 const Event& ReplayTransport::next(const char* what) {
-    while (pos_ < ev_.size() && ev_[pos_].k == "fn") {
-        recentFn_.push_back(ev_[pos_].f);
-        if (recentFn_.size() > 6) recentFn_.erase(recentFn_.begin());
+    while (pos_ < callEnd_ && !isUsb(ev_[pos_].k)) {
+        if (ev_[pos_].k == "sleep")
+            mismatch(std::string("Canon paused ") + std::to_string(ev_[pos_].v) + " ms before this " + what);
+        if (ev_[pos_].k == "fn") {
+            recentFn_.push_back(ev_[pos_].f);
+            if (recentFn_.size() > 6) recentFn_.erase(recentFn_.begin());
+        }
         ++pos_;
     }
-    if (pos_ >= ev_.size()) mismatch(std::string("trace finished, driver still doing ") + what);
+    if (pos_ >= callEnd_) mismatch(std::string("Canon's call ended, driver still doing ") + what);
     ++matched_;
     return ev_[pos_++];
 }
 
-size_t ReplayTransport::remaining() const {
-    size_t n = 0;
-    for (size_t i = pos_; i < ev_.size(); ++i) n += isUsb(ev_[i].k);
-    return n;
+uint32_t ReplayTransport::ticks() {
+    while (tickPos_ < callEnd_ && ev_[tickPos_].k != "t") ++tickPos_;
+    if (tickPos_ >= callEnd_) mismatch("driver reads the clock more often than Canon did");
+    return uint32_t(ev_[tickPos_++].v);
 }
 
 std::string ReplayTransport::context() const {
-    std::string s = "after " + std::to_string(matched_) + " matched transfers; Canon was in:";
+    std::string s = "API " + std::to_string(callApi_) + ", after " + std::to_string(matched_) +
+                    " matched transfers; Canon was in:";
     for (const auto& f : recentFn_) s += " " + f;
     return s;
 }

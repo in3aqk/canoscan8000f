@@ -41,7 +41,7 @@ public:
     void bulkOut(const uint8_t* data, size_t len) override;
     void bulkIn(uint8_t* data, size_t len) override;
     void sleepMs(unsigned ms) override;
-    double nowMs() override;
+    uint32_t ticks() override;
 
 private:
     libusb_context* ctx_ = nullptr;

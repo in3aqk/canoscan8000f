@@ -27,7 +27,30 @@ public:
     // InitializeScanner: carriage home, registers, gamma, motor tables, carriage unlock check
     void initialize();
 
+    // Light source (Canon API 7). Returns true when the lamp is ready; false while it is still
+    // warming up (call again about once a second). Throws ScanError on failure.
+    struct LampRequest {
+        bool film = true;        // lid lamp (film adapter) or flatbed lamp
+        bool infrared = false;   // IR LED of the film adapter
+        uint8_t filmType = 4;    // 0/4 colour positive, other values = negative (Canon's byte 8)
+    };
+    bool lamp(const LampRequest& req);
+
     bool filmMode() const { return film_; }
+
+    // Canon's preferences file with the carriage reference positions (CNQ2403w.shd format),
+    // restored into the scanner after a power cycle; empty = none
+    std::string refPositionsFile;
+
+    // motor tables (also used by calibration and scanning)
+    struct MotorState {
+        int period = 16000;      // base line period (chip clocks)
+        float speed = 1.0f;      // deceleration table scale
+        bool doubleStep = false; // half-step motor mode (Canon flag at 0x10067e98)
+        bool halfPeriod = false; // halves the scan period (Canon flag at 0x10067f80)
+        bool fastRamp = false;   // ramp table entries divided by 2 (Canon flag at 0x1001c6e8)
+    } motor_;
+    void buildScanMotorTables(unsigned dpi, unsigned steps);
 
 private:
     // --- initialisation helpers
@@ -42,8 +65,34 @@ private:
     void buildGoHomeMotor() { buildGoHomeMotorTable(kGoHomeTable, kGoHomeSteps); }
     void buildShortGoHomeMotor() { buildGoHomeMotorTable(kShortGoHomeTable, kShortGoHomeSteps); }
     void detectBlackMark(int mode);
+    // lamp
+    bool filmAdapterPresent();
+    void filmLampOn();
+    bool checkFilmLampWarmup();
+    bool lampWarmupStep(bool cancel);
+    void lampPwmAdjust();
+    void cancelWarmup();
+    bool loadRefPositions();
+    uint32_t elapsedMs();
+    void resetClock();
+    struct MinMax { unsigned max[3], min[3]; };
+    MinMax measureLine(bool sixteenBit = false);
+    void oneLineScanStart(unsigned firstPixel, unsigned pixels, bool defaultGain);
+    void oneLineScanEnd();
+    void moveToFilmShadingPosition();
+    void motorMove(unsigned steps, bool backward);
+    void readIni();
+    void writeIni();
+    void readWarmup();
+    void ccdSetting(int mode);
+    void defaultAfeGain();
+    void identityColourMatrix();
+    void waitIdleAtHome();
     void detectCarriageUnlock();
     void delayMs(unsigned ms) { a_.transport().sleepMs(ms); }
+    uint32_t ticks() { return a_.transport().ticks(); }
+    static constexpr double kTickMs = 16.66;
+    static uint32_t msOf(uint32_t t) { return uint32_t(kTickMs * t); }
     [[noreturn]] void fail(const std::string& what, int code);
 
     // addresses of constant tables in Canon's data section
@@ -62,6 +111,25 @@ private:
     unsigned filmPwm_ = 0x320, flatbedPwm_ = 0x320;
     unsigned lampOffCount_ = 12;
     bool unlockChecked_ = false;
+    bool lampSelected_ = false;      // Canon flag 0x1001f930
+
+    // values the scanner keeps in its RAM (Canon "ini"): positions and lamp PWM
+    uint16_t ini_[5] = {};      // [0] ? [1] film shading offset [2] home to lock [3] ? [4] film base
+    // lamp state machine (Canon API 7 / lamp_warmup_procedure)
+    bool sourceIsFilm_ = false;      // current source selected by API 7
+    bool justInitialized_ = true;    // first lamp call after initialisation only reports warming
+    bool warming_ = false;
+    bool warmChecked_ = false;
+    int lampMode_ = 2;
+    struct Warmup {
+        bool started = false, wait1 = false, measured1 = false, wait2 = false, checked = false,
+             pwmDone = false, stable = false, done = false, longWaitDone = false;
+        bool longWarm = false;
+        uint32_t t0 = 0, longWaitMs = 80000;
+        unsigned readings = 0, stableCount = 0;
+        unsigned cur[3] = {}, prev[3] = {}, last[3] = {};
+        unsigned counter = 0;
+    } wu_;
 };
 
 }  // namespace cs8000f
