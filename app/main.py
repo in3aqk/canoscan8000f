@@ -50,7 +50,9 @@ DEFAULT_RES = '2400 (optical, true maximum)'
 ROTATIONS = {'None': 0, '90° clockwise': -1, '180°': 2, '90° counter-clockwise': 1}  # np.rot90 k
 FILE_TYPES = {'TIFF 16 bit': '.tif', 'TIFF 8 bit': '.tif', 'JPEG 8 bit': '.jpg'}
 FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW = 'Positive (slides)', 'Colour negative', 'Colour negative (raw)'
-FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE, FILM_NEGATIVE_RAW]
+FILM_NEGATIVE_FINISHED = 'Colour negative (finished)'
+FILM_TYPES = [FILM_POSITIVE, FILM_NEGATIVE_FINISHED, FILM_NEGATIVE, FILM_NEGATIVE_RAW]
+FINISH_CONTRAST = 1.3   # densita' -> luce: 10^(1.3 x) (circa 4 stop di gamma dinamica)
 NEG_TARGET = 0.6       # film base at ~60% of full scale: headroom for the unstable red channel
 NEG_MAX_GAIN = 14.5    # exposure struct limit is 0xee48 (x14.9)
 NEG_CACHE_S = 15 * 60
@@ -601,6 +603,20 @@ class App:
         return patch
 
     @staticmethod
+    def _finish_negative(x):
+        """Ready-to-use positive from the density image x (0..1): black and white point per
+        channel for this frame (neutral shadows and highlights; the edges, which may show the
+        holder, left out of the measure), density back to linear light, display gamma 2.2."""
+        h, w = x.shape[:2]
+        my, mx = h // 12, w // 12
+        inner = x[my:h - my:2, mx:w - mx:2].reshape(-1, 3)
+        b = np.percentile(inner, 0.2, axis=0)
+        t = np.percentile(inner, 99.8, axis=0)
+        y = np.clip((x - b) / np.maximum(t - b, 1e-3), 0, 1)
+        y = (np.power(np.float32(10.0), FINISH_CONTRAST * y) - 1) / (10 ** FINISH_CONTRAST - 1)
+        return np.power(y, 1 / 2.2, dtype=np.float32)
+
+    @staticmethod
     def _looks_negative(results):
         """Colour negative film: even the thinnest parts (film base) are strongly orange.
         Slides have near-neutral highlights. Brightest 1% inside the frames, B/R and G/R."""
@@ -639,7 +655,7 @@ class App:
         stamp = time.strftime('%Y%m%d_%H%M%S')  # one date_time for the whole batch
         os.makedirs(o['outdir'], exist_ok=True)
         xdpi, ydpi, fdpi = o['res']
-        negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW)
+        negative = o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_RAW, FILM_NEGATIVE_FINISHED)
         regions = [(f.x, f.y, f.w, f.h) for f in frames]
         gains = None
         if negative:
@@ -663,7 +679,7 @@ class App:
                                      'but Film is set to "Positive (slides)": they are saved '
                                      'uninverted. Choose "Colour negative" and scan again.'))
         neg_levels = None
-        if o['film'] == FILM_NEGATIVE:
+        if o['film'] in (FILM_NEGATIVE, FILM_NEGATIVE_FINISHED):
             status('Measuring film base…')
             neg_levels = self._negative_levels(results, frames, o['margin'], xdpi, ydpi)
             self.events.put(('status', 'Film base %s, densest %s' % (
@@ -689,8 +705,11 @@ class App:
                 hi, lo = neg_levels
                 np.maximum(a, 1.0, out=a)
                 a = np.log(hi / a) / np.log(hi / lo)
-                a = np.clip(a, 0, 1) * 65535.0
-            if o['levels']:
+                a = np.clip(a, 0, 1)
+                if o['film'] == FILM_NEGATIVE_FINISHED:
+                    a = self._finish_negative(a)
+                a *= 65535.0
+            if o['levels'] and o['film'] != FILM_NEGATIVE_FINISHED:
                 lo = np.percentile(a, 0.1, axis=(0, 1))
                 hi = np.percentile(a, 99.9, axis=(0, 1))
                 a = (a - lo) * (65535.0 / np.maximum(hi - lo, 1))

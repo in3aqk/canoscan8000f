@@ -39,8 +39,11 @@ carriage pass.
 measuring pass, so the orange film base is about 60% of full scale in each channel. The negative
 is then inverted in density space, with the film base and the densest point measured over the
 whole batch, so every frame of a roll gets the same conversion. The result is a flat,
-log-encoded positive without the orange mask, meant for post-processing. *Colour negative (raw)*
-saves the exposed negative without inversion, for your own conversion tools.
+log-encoded positive without the orange mask, meant for post-processing. *Colour negative
+(finished)* goes on to a ready-to-use positive: black and white point per channel for each frame
+(neutral shadows and highlights), density converted back to light, display gamma; it only needs
+the usual touches. *Colour negative (raw)* saves the exposed negative without inversion, for your
+own conversion tools.
 
 **Dust removal** (*Remove dust*): after the colour pass the carriage makes a second pass with
 the film adapter's infrared LED. Colour film dyes are almost transparent to infrared, dust and
