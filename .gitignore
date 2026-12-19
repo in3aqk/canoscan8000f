@@ -1,0 +1,15 @@
+# build
+build/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store
+
+# Materiale Canon protetto da copyright: NON va pubblicato.
+# Ognuno lo scarica ed estrae da se' (vedi README).
+vendor/
+re/bin/
+re/image/
+re/out/
+re/proj/
+re/emu/prefs/
