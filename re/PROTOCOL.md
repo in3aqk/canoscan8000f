@@ -41,3 +41,23 @@ Elenco completo dei setter `set_*_pXX` (il suffisso è il numero di registro): v
 2. `WaitCarriageAtHome`
 3. polling `ALOCK` (reg 0x64 bit 6) fino a 1000 × 30 ms: se il carrello è bloccato, errore 0xb0
 4. `si_InitializeAllRegister`, `si_check_afterPowerOn`, `detect_carriage_unlock`
+
+## API pubblica della libreria (theShlbDispatchTable, verificata con scansioni reali il 2026-12-19)
+
+Sequenza che produce una scansione (vedi `re/emu/run_scan.py`):
+
+| # | Funzione | Note |
+|---|---|---|
+| init | inizializzazione CFM (0x1001b430) | una volta |
+| 0 | apri driver | arg: percorso bundle (ignorato nell'emulatore) |
+| 3 | `InitializeScanner` | registri, lampada piano, gamma, motore, controllo blocco carrello (~2,5 s) |
+| 5 | `GetScannerAbilityEx(buf)` | "CANON" "IX-24035H" "Toshiba2400", 2400×4800 dpi, area 0x4fc0×0x6da0 |
+| 7 | lampada/sorgente `(struct[13])` | byte3: 0 piano, 1 pellicola; byte5: LED IR; byte8: 4 colore. Ritorna 0 con errore 0xa4 finché scalda: richiamare (~40–80 s) |
+| 9 | `SetParameter(SCANPARAMETER[0x24])` | u16 BE: xres, yres, x, y, w, h (1/2400"), ..., byte 0x10 modo (0 b/n, 2 grigi, 4 colore), byte 0x12 bit (1/8/16/24/48) |
+| 11 | calibrazione shading `(sorgente)` | 1 pellicola, 0 piano; scrive `CNQ2403*.shd` nelle preferenze |
+| 12 | avvio scansione | calibrazione, buffer, `start_scanning` |
+| 13 | leggi dati `(0, buf, nbyte)` | RGB 8 bit interleaved |
+| 14 | fine scansione | |
+| 2 | chiudi | |
+
+Codice errore corrente: `*(*(TOC-0x7f6c))`; errore interno `*(*(TOC-0x7f80))`.
