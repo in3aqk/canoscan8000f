@@ -226,7 +226,9 @@ class App:
                         variable=self.levels).pack(anchor='w')
         self.dust = tk.BooleanVar(value=False)
         ttk.Checkbutton(box, text='Remove dust (infrared pass; colour film only)',
-                        variable=self.dust).pack(anchor='w')
+                        variable=self.dust, command=self._dust_warning).pack(anchor='w')
+        ttk.Label(box, text='⚠ Not for black-and-white silver film or Kodachrome',
+                  foreground='#a60').pack(anchor='w', padx=(20, 0))
         self.est = ttk.Label(box, text='', foreground='#666')
         self.est.pack(anchor='w')
 
@@ -257,6 +259,17 @@ class App:
 
         for v in (self.dpi, self.fmt, self.ftype):
             v.trace_add('write', lambda *a: self._update_estimate())
+
+    def _dust_warning(self):
+        if self.dust.get():
+            messagebox.showwarning(
+                'CanoScan 8000F',
+                'Dust removal works with colour film only (colour negatives and slides such as '
+                'Ektachrome, Fujichrome, Agfachrome).\n\n'
+                'Do not use it with black-and-white silver film or Kodachrome: their image '
+                'blocks infrared, so the picture itself would be taken for dust and retouched '
+                'away.\n\nChromogenic black-and-white film (C-41 process, e.g. Ilford XP2) is '
+                'dye-based and works.')
 
     # ---------------------------------------------------------- geometria
     def _units_per_canvas_px(self):

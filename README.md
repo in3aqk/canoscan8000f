@@ -47,7 +47,8 @@ the film adapter's infrared LED. Colour film dyes are almost transparent to infr
 scratches are not, so the IR scan is a map of the defects; they are filled in from the
 surrounding pixels before the file is saved (the share of retouched pixels is shown in the
 status line). It does not work with black-and-white silver film or Kodachrome, whose image
-blocks infrared too. The IR pass takes about as long as the colour pass.
+blocks infrared too (the app warns about this when the option is turned on); chromogenic
+black-and-white film (C-41, e.g. Ilford XP2) is dye-based and works. The IR pass takes about as long as the colour pass.
 
 ## How it works
 
