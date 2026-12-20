@@ -4,8 +4,6 @@ In film mode the holder and the slide mounts are opaque (close to 0), while the 
 lets light through even where the scene is dark. We threshold, dilate to merge dark parts of a
 picture, label connected regions and keep the ones that look like pictures.
 """
-from collections import deque
-
 from numpy.lib.stride_tricks import sliding_window_view
 
 import numpy as np
@@ -33,29 +31,63 @@ def _box_mean(a, r):
     return a
 
 
+def _runs(mask):
+    """4-connected components as horizontal runs: (row, start, end, component) arrays, with
+    components numbered in raster order of their first pixel."""
+    h, w = mask.shape
+    d = np.diff(np.pad(mask.astype(np.int8), ((0, 0), (1, 1))), axis=1)
+    row, start = np.nonzero(d == 1)
+    end = np.nonzero(d == -1)[1]
+    first = np.searchsorted(row, np.arange(h + 1)).tolist()
+    s, e = start.tolist(), end.tolist()
+    parent = list(range(len(s)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+    for y in range(1, h):
+        i, j = first[y - 1], first[y]
+        while i < first[y] and j < first[y + 1]:
+            if s[i] < e[j] and s[j] < e[i]:
+                a, b = find(i), find(j)
+                parent[max(a, b)] = min(a, b)
+            if e[i] < e[j]:
+                i += 1
+            else:
+                j += 1
+    roots = np.array([find(i) for i in range(len(s))], dtype=np.int64)
+    return row, start, end, np.unique(roots, return_inverse=True)[1]
+
+
 def _label(mask):
     """4-connected components: returns list of (y0, x0, y1, x1, pixel count)."""
-    h, w = mask.shape
-    seen = np.zeros_like(mask, dtype=bool)
-    out = []
-    ys, xs = np.nonzero(mask)
-    for sy, sx in zip(ys, xs):
-        if seen[sy, sx]:
-            continue
-        q = deque([(sy, sx)])
-        seen[sy, sx] = True
-        y0 = y1 = sy
-        x0 = x1 = sx
-        n = 0
-        while q:
-            y, x = q.popleft()
-            n += 1
-            y0, y1, x0, x1 = min(y0, y), max(y1, y), min(x0, x), max(x1, x)
-            for ny, nx in ((y - 1, x), (y + 1, x), (y, x - 1), (y, x + 1)):
-                if 0 <= ny < h and 0 <= nx < w and mask[ny, nx] and not seen[ny, nx]:
-                    seen[ny, nx] = True
-                    q.append((ny, nx))
-        out.append((y0, x0, y1 + 1, x1 + 1, n))
+    row, start, end, comp = _runs(mask)
+    if len(comp) == 0:
+        return []
+    n = comp.max() + 1
+    y0, x0 = np.full(n, mask.shape[0]), np.full(n, mask.shape[1])
+    y1, x1 = np.zeros(n, int), np.zeros(n, int)
+    np.minimum.at(y0, comp, row)
+    np.minimum.at(x0, comp, start)
+    np.maximum.at(y1, comp, row + 1)
+    np.maximum.at(x1, comp, end)
+    size = np.bincount(comp, weights=end - start).astype(int)
+    return list(zip(y0.tolist(), x0.tolist(), y1.tolist(), x1.tolist(), size.tolist()))
+
+
+def _connected_to(mask, seeds, share=0.2):
+    """The components of mask holding seed pixels, at least `share` of those of the first one."""
+    row, start, end, comp = _runs(mask)
+    out = np.zeros(mask.shape, dtype=bool)
+    if len(comp) == 0:
+        return out
+    c = np.pad(np.cumsum(seeds & mask, axis=1), ((0, 0), (1, 0)))
+    hit = np.bincount(comp, weights=c[row, end] - c[row, start])
+    hit = hit >= max(1, share * hit.max())
+    for y, a, b in zip(row[hit[comp]], start[hit[comp]], end[hit[comp]]):
+        out[y, a:b] = True
     return out
 
 
@@ -211,16 +243,108 @@ def detect_frames(preview, dpi, units_per_inch=2400, margin_mm=1.0, frame_mm=Non
 
 PRINT_MIN_MM = 25.0      # smallest print side (passport photos are 35 mm)
 PRINT_DIFF = 14          # 8-bit colour distance from the lid that counts as paper
+LID_STEP = 0.055         # 3x3 range of the lid, relative to its level: its brightness drifts
+                         # (light reflected beside the prints) but only in small steps, a print
+                         # edge is sharp
+LID_TINT = 0.085         # distance from the lid tint at the same brightness, relative as well
+LID_NEAR = 0.25          # distance from the lid colour on a dark lid, relative to its level
+LID_TRIES = 5            # common colours tried as the lid
+CUT_TILT = 8.0           # degrees: prints laid askew
+CUT_TOUCH_MM = 30.0      # a cut between two prints may cross this much paper
 PRINT_LINE_MM = 1.0      # thinner than 2 mm (edges and seams of the lid): not a print
 PRINT_FILL = 0.6         # a print fills most of its bounding box
 
 
 def _erode(mask, r):
-    return _box_mean(mask.astype(np.float32), r) > 0.999
+    return ~_dilate(~mask, r)
 
 
 def _dilate(mask, r):
-    return _box_mean(mask.astype(np.float32), r) > 0.001
+    return np.asarray(Image.fromarray((mask * 255).astype(np.uint8)).filter(
+        ImageFilter.MaxFilter(2 * r + 1))) > 0
+
+
+def _close(mask, r):
+    return _erode(_dilate(np.pad(mask, 2 * r), r), r)[2 * r:-2 * r, 2 * r:-2 * r]
+
+
+def _lid_mask(rgb, edge):
+    """Pixels of the lid: those close to its usual colour, plus the smooth areas of the same tint
+    connected to them, however much the brightness drifts on the way. On a full bed the most
+    common colour may belong to a print: among the common ones, the lid is the one that shows
+    most in the band of `edge` pixels along the sides of the bed.
+    Returns (lid, pixels of the lid colour anywhere, prints included)."""
+    hi = sliding_window_view(np.pad(rgb, ((1, 1), (1, 1), (0, 0)), mode='edge'), (3, 3), axis=(0, 1))
+    step = (hi.max(axis=(-1, -2)) - hi.min(axis=(-1, -2))).max(axis=2)
+    q = (rgb // 16).astype(np.int32)
+    key = (q[..., 0] * 16 + q[..., 1]) * 16 + q[..., 2]
+    band = np.ones(key.shape, dtype=bool)
+    band[edge:-edge, edge:-edge] = False
+    count = np.bincount(key.ravel()) + 4 * np.bincount(key[band], minlength=key.max() + 1)
+    best = None
+    for k in np.argsort(count)[::-1][:LID_TRIES]:
+        bg = np.median(rgb[key == k], axis=0)
+        level = float(bg.max())
+        near = np.abs(rgb - bg).max(axis=2) <= min(PRINT_DIFF, max(6.0, LID_NEAR * level))
+        gain = rgb.sum(axis=2, keepdims=True) / max(1.0, float(bg.sum()))
+        tint = np.abs(rgb - gain * bg).max(axis=2) <= max(2.0, LID_TINT * level)
+        smooth = (step <= max(2.0, LID_STEP * level)) & tint & (np.abs(gain[..., 0] - 1) < 0.6)
+        # what matches the lid inside a print is not connected to the sides of the bed
+        lid = _connected_to(smooth | (near & (step <= PRINT_DIFF)), band & near)
+        score = np.count_nonzero(lid & band)
+        if best is None or score > 1.1 * best[0]:
+            best = (score, _dilate(lid, 1), near)  # the 3x3 range stops a pixel short of an edge
+    return best[1:]
+
+
+def _cut_prints(paper, lid, px_per_mm):
+    """Separate the prints of one region with straight cuts, tilted up to CUT_TILT degrees, that
+    run mostly over the lid. Prints laid slightly askew leave a wedge between them and may almost
+    touch at one end, so a cut may cross a short stretch of paper.
+    paper, lid: masks of the region. Returns [(x0, y0, x1, y1)]."""
+    min_side, touch = PRINT_MIN_MM * px_per_mm, CUT_TOUCH_MM * px_per_mm
+    out, todo = [], [paper]
+    while todo:
+        part = todo.pop()
+        ys, xs = np.nonzero(part)
+        if len(ys) == 0:
+            continue
+        y0, x0, y1, x1 = ys.min(), xs.min(), ys.max() + 1, xs.max() + 1
+        sub = part[y0:y1, x0:x1] & ~lid[y0:y1, x0:x1]
+        best = None
+        for flip in (False, True):
+            m = sub.T if flip else sub
+            h, w = m.shape
+            if h < 2 * min_side:
+                continue
+            my, mx = np.nonzero(m)
+            for deg in np.arange(-CUT_TILT, CUT_TILT + 0.1, 0.5):
+                t = np.tan(np.radians(deg))
+                # paper pixels on each line y = v + t * (x - w / 2)
+                v = np.rint(my - t * (mx - w / 2)).astype(int)
+                n = np.bincount(v[(v >= 0) & (v < h)], minlength=h)
+                lo, hi = int(min_side), int(h - min_side)
+                k = lo + int(np.argmin(n[lo:hi])) if hi > lo else lo
+                if n[k] > min(touch, 0.4 * w):
+                    continue
+                # middle of the gap
+                j = k
+                while j + 1 < hi and n[j + 1] <= n[k]:
+                    j += 1
+                cost = (n[k] / w, -(j - k), abs(deg))
+                if best is None or cost < best[0]:
+                    best = (cost, flip, t, (k + j) // 2, w)
+        if best is None:
+            out.append((x0, y0, x1, y1))
+            continue
+        _, flip, t, k, w = best
+        a, b = (xs - x0, ys - y0) if not flip else (ys - y0, xs - x0)
+        below = b - t * (a - w / 2) > k
+        for side in (below, ~below):
+            m = np.zeros_like(part)
+            m[ys[side], xs[side]] = True
+            todo.append(m & ~lid)
+    return out
 
 
 def _xy_cut(mask, x0, y0, x1, y1, gap, keep=0.3, cut=0.15):
@@ -266,28 +390,32 @@ def _xy_cut(mask, x0, y0, x1, y1, gap, keep=0.3, cut=0.15):
 
 
 def detect_prints(preview, dpi, units_per_inch=2400, margin_mm=1.0):
-    """Photo prints on the flatbed. The lid (or its mat) is the most common colour of the bed
-    and has no texture; prints are what differs from it. Thin lid structures are opened away,
+    """Photo prints on the flatbed. The lid (or its mat) is a common colour along the sides
+    of the bed and has no texture, though its brightness may vary; prints are what differs from it. Thin lid structures are opened away,
     holes inside a print (areas that happen to match the lid colour) closed.
     Returns [(x, y, w, h)] in scanner units, top to bottom then left to right."""
     px_per_mm = dpi / 25.4
     rgb = np.asarray(preview.convert('RGB')).astype(np.float32)
-    q = (rgb // 8).astype(np.int32)
-    key = (q[..., 0] * 32 + q[..., 1]) * 32 + q[..., 2]
-    bg = np.median(rgb[key == np.bincount(key.ravel()).argmax()], axis=0)
-    paper = np.abs(rgb - bg).max(axis=2) > PRINT_DIFF
+    lid, lid_colour = _lid_mask(rgb, max(2, int(10 * px_per_mm)))
     r = max(1, int(round(PRINT_LINE_MM * px_per_mm)))
-    paper = _dilate(_erode(paper, r), r)          # opening: drop lines and specks
-    paper = _erode(_dilate(paper, 2 * r), 2 * r)  # closing: fill holes
+    # opening: drop lines, specks and strips along the edge of the bed
+    paper = _dilate(_erode(np.pad(~lid, r), r), r)[r:-r, r:-r]
+    # lid pockets closed in between prints: thick enough not to be detail of a picture
+    pocket = lid_colour & paper
+    pocket = _dilate(_erode(pocket, 1), 1)
     gap = max(2, int(2 * px_per_mm))
     found = []
-    for y0, x0, y1, x1, _ in _label(paper):
-        for bx0, by0, bx1, by1 in _xy_cut(paper, x0, y0, x1, y1, gap):
-            if min(by1 - by0, bx1 - bx0) < PRINT_MIN_MM * px_per_mm:
-                continue
-            if paper[by0:by1, bx0:bx1].mean() < PRINT_FILL:
-                continue
-            found.append((bx0, by0, bx1, by1))
+    for y0, x0, y1, x1, _ in _label(_close(paper, 2 * r)):
+        part, hole = paper[y0:y1, x0:x1], pocket[y0:y1, x0:x1]
+        for cx0, cy0, cx1, cy1 in _cut_prints(part, hole, px_per_mm):
+            solid = _close((part & ~hole)[cy0:cy1, cx0:cx1], 2 * r)
+            for bx0, by0, bx1, by1 in _xy_cut(solid, 0, 0, cx1 - cx0, cy1 - cy0, gap, keep=0.12):
+                if min(by1 - by0, bx1 - bx0) < PRINT_MIN_MM * px_per_mm:
+                    continue
+                if solid[by0:by1, bx0:bx1].mean() < PRINT_FILL:
+                    continue
+                ox, oy = x0 + cx0, y0 + cy0
+                found.append((ox + bx0, oy + by0, ox + bx1, oy + by1))
     u = units_per_inch / dpi
     m = margin_mm * units_per_inch / 25.4
     row_h = 20 * units_per_inch / 25.4
