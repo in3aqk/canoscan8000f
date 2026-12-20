@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -88,6 +89,12 @@ int guard(cs_scanner* s, F f) {
     }
     return -1;
 }
+// Gentle on an old mechanism by default; CS8000F_RETURN_SLOWDOWN=1 is Canon's own speed.
+double returnSlowdown() {
+    const char* env = std::getenv("CS8000F_RETURN_SLOWDOWN");
+    const double v = env ? std::atof(env) : 2.0;
+    return v >= 1.0 && v <= 3.0 ? v : 2.0;
+}
 }  // namespace
 
 extern "C" {
@@ -101,6 +108,7 @@ cs_scanner* cs_open(const char* canon_library, const char* prefs_dir, char* err,
         s->asic = std::make_unique<Asic>(*s->bridge);
         s->scanner = std::make_unique<Scanner>(*s->asic, *s->data);
         if (prefs_dir) s->scanner->refPositionsFile = std::string(prefs_dir) + "/CNQ2403w.shd";
+        s->scanner->returnSlowdown = returnSlowdown();
         s->scanner->initialize();
     } catch (const std::exception& e) {
         if (err && errlen) {

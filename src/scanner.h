@@ -62,6 +62,9 @@ public:
 
     bool filmMode() const { return film_; }
 
+    // the carriage returns home this many times slower than with Canon's driver (1 = as Canon,
+    // needed by the replay tests); ramps get gentler by its square
+    double returnSlowdown = 1.0;
     // Canon's preferences file with the carriage reference positions (CNQ2403w.shd format),
     // restored into the scanner after a power cycle; empty = none
     std::string refPositionsFile;
@@ -84,8 +87,8 @@ private:
     void setLampOffCount(unsigned count);
     void downloadFirstGamma();
     void downloadSecondGamma();
-    void buildGoHomeMotorTable(uint32_t table, unsigned n);
-    void buildGoHomeMotor() { buildGoHomeMotorTable(kGoHomeTable, kGoHomeSteps); }
+    void buildGoHomeMotorTable(uint32_t table, unsigned n, double slowdown = 1.0);
+    void buildGoHomeMotor() { buildGoHomeMotorTable(kGoHomeTable, kGoHomeSteps, returnSlowdown); }
     void buildShortGoHomeMotor() { buildGoHomeMotorTable(kShortGoHomeTable, kShortGoHomeSteps); }
     void detectBlackMark(int mode);
     // lamp

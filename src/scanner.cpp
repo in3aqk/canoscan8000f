@@ -49,7 +49,7 @@ void Scanner::initialize() {
 }
 
 void Scanner::waitCarriageAtHome() {
-    for (int i = 0; i < 1000; ++i) {
+    for (int i = 0; i < int(1000 * returnSlowdown); ++i) {
         if (a_.atHome()) return;
         if (a_.watchdog() == kWatchdogDead) fail("scanner not responding", kErrUsb);
         delayMs(20);
@@ -149,10 +149,10 @@ void Scanner::downloadSecondGamma() {
     for (uint32_t addr : {0x80ffffu, 0x807fffu, 0x80ffffu, 0x817fffu}) a_.ramWrite(addr, g);
 }
 
-void Scanner::buildGoHomeMotorTable(uint32_t table, unsigned n) {
+void Scanner::buildGoHomeMotorTable(uint32_t table, unsigned n, double slowdown) {
     std::vector<uint8_t> t(4 * n);
     for (unsigned i = 0; i < n; ++i) {
-        uint32_t v = uint32_t(double(float(double(d_.u32(table + 4 * i)))) / kMotorScale);
+        uint32_t v = uint32_t(slowdown * (double(float(double(d_.u32(table + 4 * i)))) / kMotorScale));
         t[4 * i] = uint8_t(v >> 24);
         t[4 * i + 1] = uint8_t(v >> 16);
         t[4 * i + 2] = uint8_t(v >> 8);
