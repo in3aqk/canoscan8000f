@@ -323,6 +323,8 @@ class App:
         ttk.Combobox(row, textvariable=self.ftype, values=list(FILE_TYPES), width=10,
                      state='readonly').pack(side='left')
 
+        self.auto_scan = None  # source of a running "Preview + detect + scan"
+        self.btn_auto = ttk.Button(side, text='Preview + detect + scan', command=self._preview_scan)
         self.btn_scan = ttk.Button(side, text='Scan frames', command=self._scan)
         self.btn_cancel = ttk.Button(side, text='Cancel', command=self.cancel_flag.set, state='disabled')
         self.progress = ttk.Progressbar(side, maximum=1.0)
@@ -331,7 +333,8 @@ class App:
         self.status.pack(side='bottom', anchor='w')
         self.progress.pack(side='bottom', fill='x', pady=6)
         self.btn_cancel.pack(side='bottom', fill='x')
-        self.btn_scan.pack(side='bottom', fill='x', pady=(10, 4))
+        self.btn_scan.pack(side='bottom', fill='x', pady=4)
+        self.btn_auto.pack(side='bottom', fill='x', pady=(10, 0))
         output_box.pack(side='bottom', fill='x', pady=4)
         scan_box.pack(side='bottom', fill='x', pady=4)
         frames_box.pack(fill='both', expand=True, pady=4)
@@ -546,8 +549,9 @@ class App:
 
     # ---------------------------------------------------------- rilevamento
     def _detect(self):
+        """Replace the frames with the detected ones; False (frames untouched) if there are none."""
         if self.preview_raw is None or self.busy:
-            return
+            return False
         if self.source.get() == 'flatbed':
             found = detect_prints(self.preview_raw, PREVIEW_DPI, UNITS, self.margin.get())
         else:
@@ -556,7 +560,7 @@ class App:
                                   frame_mm=strip_frame_mm(size))
         if not found:
             self.status.config(text='No frames detected: add them by clicking the preview.')
-            return
+            return False
         self.frames = [Frame(*f) for f in found]
         for f in self.frames:
             self._clamp(f)
@@ -564,6 +568,7 @@ class App:
         self._refresh_list()
         self.status.config(text='%d frame(s) detected. They are remembered for the next scans.'
                                 % len(self.frames))
+        return True
 
     def _is_negative(self):
         return self.source.get() == 'film' and self.film.get() != FILM_POSITIVE
@@ -629,6 +634,7 @@ class App:
         st = 'disabled' if busy else 'normal'
         self.btn_preview.config(state=st)
         self.btn_scan.config(state=st)
+        self.btn_auto.config(state=st)
         self.btn_detect.config(state=st)
         self.btn_cancel.config(state='normal' if busy else 'disabled')
         if busy:
@@ -637,6 +643,31 @@ class App:
     def _preview(self):
         self._set_busy(True)
         self.jobs.put(('preview', self.source.get()))
+
+    def _preview_scan(self):
+        """Preview, detect the frames and scan them in one go."""
+        self._preview()
+        self.auto_scan = self.source.get()
+
+    def _preview_done(self):
+        source, self.auto_scan = self.auto_scan, None
+        cancelled = self.cancel_flag.is_set()
+        self._set_busy(False)
+        self.status.config(text='Preview ready. Click the frames to scan.')
+        found = (self.autodetect.get() or source is not None) and self._detect()
+        self._redraw()
+        if source is None:
+            return
+        # never scan the frames of an earlier original, nor after Cancel
+        if cancelled:
+            self.status.config(text='Cancelled after the preview.')
+        elif source != self.source.get():
+            self.status.config(text='Original changed during the preview: not scanned.')
+        elif not found:
+            self.status.config(text='No frames detected, nothing scanned: add them by clicking '
+                                    'the preview, then press "Scan frames".')
+        else:
+            self._scan()
 
     def _scan(self):
         if not self.frames:
@@ -920,17 +951,15 @@ class App:
                         img.save(PREVIEW_FILE)
                     except OSError:
                         pass
-                    self._set_busy(False)
-                    self.status.config(text='Preview ready. Click the frames to scan.')
-                    if self.autodetect.get():
-                        self._detect()
-                    self._redraw()
+                    self._preview_done()
                 elif kind == 'done':
+                    self.auto_scan = None
                     self._set_busy(False)
                     self.status.config(text=ev[1])
                 elif kind == 'warn':
                     messagebox.showwarning('CanoScan 8000F', ev[1])
                 elif kind == 'error':
+                    self.auto_scan = None
                     self._set_busy(False)
                     self.status.config(text='Error: ' + ev[1])
                     messagebox.showerror('CanoScan 8000F', ev[1])

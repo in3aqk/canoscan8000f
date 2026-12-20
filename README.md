@@ -35,6 +35,9 @@ driver library at run time, so the original CanoScan 8000F software is needed on
 3. **Scan frames**: default is 2400 dpi, TIFF 16 bit, no auto levels, lamp colour cast removed
    (measured through the lid's calibration window) – a neutral starting point for post-processing.
 
+**Preview + detect + scan** does it all in one go with the current settings; if no frame is found it
+stops after the preview.
+
 Frames are found automatically after the preview: slides in mounts, and film strips are cut
 into frames by fitting the regular spacing of the gaps between frames. The positions are
 remembered, so the next holder can be scanned with the same frames. All frames are read in one
