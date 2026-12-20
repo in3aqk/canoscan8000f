@@ -247,6 +247,7 @@ LID_STEP = 0.055         # 3x3 range of the lid, relative to its level: its brig
                          # (light reflected beside the prints) but only in small steps, a print
                          # edge is sharp
 LID_TINT = 0.085         # distance from the lid tint at the same brightness, relative as well
+LID_GLOW = 2.2           # a white lid between prints gets much brighter than at the sides
 LID_NEAR = 0.25          # distance from the lid colour on a dark lid, relative to its level
 LID_TRIES = 5            # common colours tried as the lid
 CUT_TILT = 8.0           # degrees: prints laid askew
@@ -286,9 +287,10 @@ def _lid_mask(rgb, edge):
         bg = np.median(rgb[key == k], axis=0)
         level = float(bg.max())
         near = np.abs(rgb - bg).max(axis=2) <= min(PRINT_DIFF, max(6.0, LID_NEAR * level))
-        gain = rgb.sum(axis=2, keepdims=True) / max(1.0, float(bg.sum()))
-        tint = np.abs(rgb - gain * bg).max(axis=2) <= max(2.0, LID_TINT * level)
-        smooth = (step <= max(2.0, LID_STEP * level)) & tint & (np.abs(gain[..., 0] - 1) < 0.6)
+        gain = rgb.sum(axis=2) / max(1.0, float(bg.sum()))
+        tint = (np.abs(rgb - gain[..., None] * bg).max(axis=2)
+                <= max(2.0, LID_TINT * level) * np.maximum(1.0, gain))
+        smooth = (step <= max(2.0, LID_STEP * level)) & tint & (gain > 0.4) & (gain < LID_GLOW)
         # what matches the lid inside a print is not connected to the sides of the bed
         lid = _connected_to(smooth | (near & (step <= PRINT_DIFF)), band & near)
         score = np.count_nonzero(lid & band)
